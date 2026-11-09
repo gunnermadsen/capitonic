@@ -127,6 +127,8 @@ pub struct DrainDescriptor {
 
 #[derive(Clone)]
 pub struct DrainContext {
+    pub target: Arc<dyn super::DrainTargetAdapter>,
+    pub staging_directory: std::path::PathBuf,
     pub pool: PgPool,
     pub job_id: Uuid,
     pub lease_token: Uuid,

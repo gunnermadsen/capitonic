@@ -23,9 +23,8 @@ use crate::domain::{
 };
 
 use super::common::{
-    create_object, db_error, existing_publication, finish_writer, invalid, io_error,
-    preflight_lake_root, publish_file, reset_publication, send_batch, start_writer,
-    verify_existing, Chunk, Publication,
+    create_object, db_error, existing_publication, finish_writer, invalid, io_error, publish_file,
+    reset_publication, send_batch, start_writer, verify_existing, Chunk, Publication,
 };
 
 const BATCH_ROWS: usize = 1_000;
@@ -303,7 +302,7 @@ impl VerifiedRowsDrain {
         chunk: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let id = create_object(context, self.kind.key(), self.kind.relation(), chunk).await?;
-        let staging = self.root.join(".staging").join(format!("{id}.parquet.tmp"));
+        let staging = context.staging_directory.join(format!("{id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, mut writer) = start_writer(staging.clone(), self.schema());
         let query = self.row_query();
@@ -375,8 +374,20 @@ impl VerifiedRowsDrain {
             chunk.range_start.format("%m"),
             chunk.range_start.format("%d"),
         );
-        let (sha, size) = publish_file(&staging, &self.root, &relative, count).await?;
-        verify_source_rows(&self.root.join(&relative), self.kind.columns(), &source_sha).await?;
+        let (sha, size) = publish_file(context, &staging, &relative, count).await?;
+        let verified_file = context
+            .target
+            .materialize_verified(
+                &relative,
+                &crate::domain::ArchiveIntegrity {
+                    sha256: sha.clone(),
+                    byte_size: size,
+                },
+                &context.staging_directory,
+                &context.shutdown,
+            )
+            .await?;
+        verify_source_rows(&verified_file, self.kind.columns(), &source_sha).await?;
         sqlx::query_as("UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,byte_size=$5,source_rows_sha256=$6,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status")
             .bind(id).bind(count).bind(relative).bind(sha).bind(size).bind(source_sha)
             .fetch_one(&context.pool).await.map_err(db_error)
@@ -584,8 +595,8 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                 summary: json!({"eligible_days":days.len(),"days":days.iter().map(|(day,_)|day).collect::<Vec<_>>(),"relation":self.kind.relation(),"cutoff":request.cutoff,"retention_days":self.kind.retention().num_hours() as f64 / 24.0,"retention_hours":self.kind.retention().num_hours(),"mode":request.mode}),
             });
         }
-        preflight_lake_root(&self.root, 0).await?;
-        fs::create_dir_all(self.root.join(".staging"))
+        context.target.preflight(0, &context.shutdown).await?;
+        fs::create_dir_all(&context.staging_directory)
             .await
             .map_err(io_error)?;
         let mut outcome = DrainOutcome {
@@ -624,16 +635,18 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                         .fetch_one(&context.pool).await.map_err(db_error)?;
                         if count != existing.row_count
                             || stored_sha.as_deref() != Some(source_sha.as_str())
-                            || verify_existing(&self.root, &existing).await.is_err()
-                            || verify_source_rows(
-                                &self.root.join(&existing.relative_path),
-                                self.kind.columns(),
-                                &source_sha,
-                            )
+                            || async {
+                                let verified_file = verify_existing(&context, &existing).await?;
+                                verify_source_rows(&verified_file, self.kind.columns(), &source_sha)
+                                    .await
+                            }
                             .await
                             .is_err()
                         {
-                            preflight_lake_root(&self.root, source_size.saturating_mul(2)).await?;
+                            context
+                                .target
+                                .preflight(source_size.saturating_mul(2), &context.shutdown)
+                                .await?;
                             reset_publication(&context, &existing).await?;
                             self.export_day(&context, &chunk).await?
                         } else {
@@ -641,7 +654,10 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                         }
                     }
                     None => {
-                        preflight_lake_root(&self.root, source_size.saturating_mul(2)).await?;
+                        context
+                            .target
+                            .preflight(source_size.saturating_mul(2), &context.shutdown)
+                            .await?;
                         self.export_day(&context, &chunk).await?
                     }
                 };

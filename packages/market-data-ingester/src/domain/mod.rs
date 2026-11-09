@@ -4,6 +4,8 @@ mod artifact;
 mod backfill;
 mod dataset;
 mod drain;
+mod drain_target;
+pub use drain_target::{ArchiveIntegrity, DrainTargetAdapter};
 mod gap;
 mod profile;
 mod strategy;

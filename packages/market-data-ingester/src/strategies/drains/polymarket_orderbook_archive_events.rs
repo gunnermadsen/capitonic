@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -107,19 +104,14 @@ impl RetainedDrainAdapter for PolymarketOrderbookArchiveEventsDrain {
         &SPEC
     }
 
-    fn root(&self) -> &Path {
-        &self.root
-    }
-
     async fn export_chunk(
         &self,
         context: &DrainContext,
         chunk: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let object_id = create_object(context, SPEC.key, SPEC.relation, chunk).await?;
-        let staging = self
-            .root
-            .join(".staging")
+        let staging = context
+            .staging_directory
             .join(format!("{object_id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, writer) = start_writer(staging.clone(), schema());
@@ -169,7 +161,7 @@ impl RetainedDrainAdapter for PolymarketOrderbookArchiveEventsDrain {
             chunk.range_start.format("%m"),
             chunk.range_start.format("%d"),
         );
-        let (sha256, byte_size) = publish_file(&staging, &self.root, &relative_path, count).await?;
+        let (sha256, byte_size) = publish_file(context, &staging, &relative_path, count).await?;
         sqlx::query_as::<_, Publication>(
             "UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,\
              byte_size=$5,status='published',published_at=clock_timestamp(),\

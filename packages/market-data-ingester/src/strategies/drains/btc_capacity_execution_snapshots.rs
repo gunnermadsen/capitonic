@@ -14,10 +14,7 @@ use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use sqlx::{postgres::PgRow, Row};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 use tokio::fs;
 use uuid::Uuid;
 const SPEC: RetainedDrainSpec = RetainedDrainSpec {
@@ -137,16 +134,13 @@ impl RetainedDrainAdapter for BtcCapacityExecutionSnapshotsDrain {
     fn spec(&self) -> &RetainedDrainSpec {
         &SPEC
     }
-    fn root(&self) -> &Path {
-        &self.root
-    }
     async fn export_chunk(
         &self,
         c: &DrainContext,
         ch: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let id = create_object(c, SPEC.key, SPEC.relation, ch).await?;
-        let staging = self.root.join(".staging").join(format!("{id}.parquet.tmp"));
+        let staging = c.staging_directory.join(format!("{id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, writer) = start_writer(staging.clone(), schema());
         let mut stream=sqlx::query("SELECT market_id,sampled_at::text,artifact_id::text,schema_version,up_source_row_number::text,up_source_timestamp::text,up_provider_received_at::text,up_best_bid::text,up_best_ask::text,up_best_bid_size::text,up_best_ask_size::text,up_bid_depth::text,up_ask_depth::text,up_ask_vwap_1::text,up_ask_vwap_5::text,up_ask_vwap_10::text,up_imbalance::text,down_source_row_number::text,down_source_timestamp::text,down_provider_received_at::text,down_best_bid::text,down_best_ask::text,down_best_bid_size::text,down_best_ask_size::text,down_bid_depth::text,down_ask_depth::text,down_ask_vwap_1::text,down_ask_vwap_5::text,down_ask_vwap_10::text,down_imbalance::text,quality_flags::text,created_at::text,up_ask_vwap_15::text,up_ask_vwap_20::text,up_ask_vwap_25::text,up_ask_vwap_30::text,up_ask_vwap_40::text,up_ask_vwap_50::text,up_ask_vwap_75::text,up_ask_vwap_100::text,up_ask_vwap_125::text,up_ask_vwap_150::text,up_ask_vwap_175::text,up_ask_vwap_200::text,down_ask_vwap_15::text,down_ask_vwap_20::text,down_ask_vwap_25::text,down_ask_vwap_30::text,down_ask_vwap_40::text,down_ask_vwap_50::text,down_ask_vwap_75::text,down_ask_vwap_100::text,down_ask_vwap_125::text,down_ask_vwap_150::text,down_ask_vwap_175::text,down_ask_vwap_200::text FROM polymarket.btc_market_capacity_execution_snapshots WHERE sampled_at >= $1 AND sampled_at < $2 ORDER BY sampled_at,market_id").bind(ch.range_start).bind(ch.range_end).fetch(&c.pool);
@@ -170,12 +164,11 @@ impl RetainedDrainAdapter for BtcCapacityExecutionSnapshotsDrain {
                 .map_err(|_| io_error("Parquet writer stopped"))?;
         }
         finish_writer(sender, writer).await?;
-        publish(c, &self.root, ch, id, staging, count).await
+        publish(c, ch, id, staging, count).await
     }
 }
 async fn publish(
     c: &DrainContext,
-    root: &Path,
     ch: &Chunk,
     id: Uuid,
     staging: PathBuf,
@@ -187,7 +180,7 @@ async fn publish(
         ch.range_start.format("%m"),
         ch.range_start.format("%d")
     );
-    let (sha, size) = publish_file(&staging, root, &rel, count).await?;
+    let (sha, size) = publish_file(c, &staging, &rel, count).await?;
     sqlx::query_as("UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,byte_size=$5,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status").bind(id).bind(count).bind(rel).bind(sha).bind(size).fetch_one(&c.pool).await.map_err(db_error)
 }
 #[async_trait]

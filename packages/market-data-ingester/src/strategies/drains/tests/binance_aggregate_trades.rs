@@ -53,10 +53,24 @@ async fn empty_closed_chunk_can_publish_verified_parquet() {
 
     let root = std::env::temp_dir().join(format!("aggregate-empty-drain-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&root).await.unwrap();
+    let context = crate::domain::DrainContext {
+        target: std::sync::Arc::new(
+            crate::strategies::drains::targets::FilesystemDrainTarget::new(root.clone()),
+        ),
+        staging_directory: root.join(".staging"),
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@localhost/unused")
+            .unwrap(),
+        job_id: Uuid::new_v4(),
+        lease_token: Uuid::new_v4(),
+        worker_id: "test".into(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        active_read_pid: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+    };
     let staging = root.join("empty.tmp");
     let (sender, writer) = start_writer(staging.clone(), binance_schema::schema());
     finish_writer(sender, writer).await.unwrap();
-    let (sha256, byte_size) = publish_file(&staging, &root, "empty.parquet", 0)
+    let (sha256, byte_size) = publish_file(&context, &staging, "empty.parquet", 0)
         .await
         .unwrap();
     assert!(byte_size > 0);
@@ -68,6 +82,6 @@ async fn empty_closed_chunk_can_publish_verified_parquet() {
         byte_size,
         status: "published".into(),
     };
-    verify_existing(&root, &publication).await.unwrap();
+    verify_existing(&context, &publication).await.unwrap();
     tokio::fs::remove_dir_all(root).await.unwrap();
 }

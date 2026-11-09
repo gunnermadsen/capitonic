@@ -24,7 +24,7 @@ use tokio::{fs, io::AsyncReadExt, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::domain::{DrainContext, DrainExecutionError};
+use crate::domain::{ArchiveIntegrity, DrainContext, DrainExecutionError};
 
 #[derive(Debug, Clone, FromRow)]
 pub struct Chunk {
@@ -299,26 +299,22 @@ pub async fn send_batch(
 }
 
 pub async fn publish_file(
+    context: &DrainContext,
     staging: &Path,
-    root: &Path,
     relative: &str,
     expected_rows: i64,
 ) -> Result<(String, i64), DrainExecutionError> {
     let (sha256, byte_size) = hash_file(staging).await?;
     verify_parquet(staging, expected_rows).await?;
-    let final_path = root.join(relative);
-    let directory = final_path.parent().ok_or_else(|| {
-        invalid(
-            "drain_path_invalid",
-            "published drain object has no parent directory",
-        )
-    })?;
-    fs::create_dir_all(directory).await.map_err(io_error)?;
-    install_verified_file(staging, &final_path, &sha256, byte_size).await?;
-    Ok((sha256, byte_size))
+    let expected = ArchiveIntegrity { sha256, byte_size };
+    context
+        .target
+        .publish(staging, relative, &expected, &context.shutdown)
+        .await?;
+    Ok((expected.sha256, expected.byte_size))
 }
 
-async fn install_verified_file(
+pub(super) async fn install_verified_file(
     staging: &Path,
     final_path: &Path,
     sha256: &str,
@@ -338,12 +334,24 @@ async fn install_verified_file(
 }
 
 pub async fn verify_existing(
-    root: &Path,
+    context: &DrainContext,
     publication: &Publication,
-) -> Result<(), DrainExecutionError> {
-    let path = root.join(&publication.relative_path);
-    verify_hash(&path, &publication.sha256, publication.byte_size).await?;
-    verify_parquet(&path, publication.row_count).await
+) -> Result<PathBuf, DrainExecutionError> {
+    let expected = ArchiveIntegrity {
+        sha256: publication.sha256.clone(),
+        byte_size: publication.byte_size,
+    };
+    let path = context
+        .target
+        .materialize_verified(
+            &publication.relative_path,
+            &expected,
+            &context.staging_directory,
+            &context.shutdown,
+        )
+        .await?;
+    verify_parquet(&path, publication.row_count).await?;
+    Ok(path)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -476,7 +484,7 @@ pub async fn verify_source_parity(
     relation: &str,
     time_column: &str,
     chunk: &Chunk,
-    root: &Path,
+    path: &Path,
     publication: &Publication,
 ) -> Result<(), DrainExecutionError> {
     let column_types: Vec<(String, String)> = sqlx::query_as(
@@ -487,7 +495,7 @@ pub async fn verify_source_parity(
     .fetch_all(&context.pool)
     .await
     .map_err(db_error)?;
-    let path = root.join(&publication.relative_path);
+    let path = path.to_owned();
     let schema = tokio::task::spawn_blocking({
         let path = path.clone();
         move || {
@@ -573,7 +581,7 @@ pub async fn verify_source_parity(
     Ok(())
 }
 
-async fn hash_file(path: &Path) -> Result<(String, i64), DrainExecutionError> {
+pub(super) async fn hash_file(path: &Path) -> Result<(String, i64), DrainExecutionError> {
     let mut file = fs::File::open(path).await.map_err(io_error)?;
     let mut hash = Sha256::new();
     let mut bytes = 0i64;
@@ -589,7 +597,11 @@ async fn hash_file(path: &Path) -> Result<(String, i64), DrainExecutionError> {
     Ok((format!("{:x}", hash.finalize()), bytes))
 }
 
-async fn verify_hash(path: &Path, expected: &str, size: i64) -> Result<(), DrainExecutionError> {
+pub(super) async fn verify_hash(
+    path: &Path,
+    expected: &str,
+    size: i64,
+) -> Result<(), DrainExecutionError> {
     let (actual, actual_size) = hash_file(path).await?;
     if actual != expected || actual_size != size {
         return Err(invalid(

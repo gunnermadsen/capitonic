@@ -143,6 +143,12 @@ impl DrainWorkerRuntime {
         tokio::pin!(heartbeat);
         let execution = strategy.execute_drain(
             DrainContext {
+                target: Arc::new(
+                    crate::strategies::drains::targets::FilesystemDrainTarget::new(
+                        strategy.storage_root().to_owned(),
+                    ),
+                ),
+                staging_directory: strategy.storage_root().join(".staging"),
                 pool: self.pool.clone(),
                 job_id: claim.job.job_id,
                 lease_token: claim.lease_token,

@@ -64,9 +64,8 @@ impl PolymarketOrderbooksDrain {
         chunk: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let object_id = create_object(context, KEY, RELATION, chunk).await?;
-        let staging = self
-            .root
-            .join(".staging")
+        let staging = context
+            .staging_directory
             .join(format!("{object_id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, writer) = start_writer(staging.clone(), orderbook_schema::schema());
@@ -112,7 +111,7 @@ impl PolymarketOrderbooksDrain {
             chunk.range_start.format("%d"),
         );
         let relative_path = format!("{partition}/{object_id}-{}.parquet", context.lease_token);
-        let (sha256, byte_size) = publish_file(&staging, &self.root, &relative_path, count).await?;
+        let (sha256, byte_size) = publish_file(context, &staging, &relative_path, count).await?;
         sqlx::query_as::<_, Publication>(
             "UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,\
              byte_size=$5,status='published',published_at=clock_timestamp(),\
@@ -134,10 +133,6 @@ impl PolymarketOrderbooksDrain {
 impl RetainedDrainAdapter for PolymarketOrderbooksDrain {
     fn spec(&self) -> &RetainedDrainSpec {
         &SPEC
-    }
-
-    fn root(&self) -> &std::path::Path {
-        &self.root
     }
 
     async fn source_count(

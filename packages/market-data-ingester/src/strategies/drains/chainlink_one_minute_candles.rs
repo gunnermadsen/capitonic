@@ -18,10 +18,7 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use rust_decimal::Decimal;
 use sqlx::FromRow;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 use tokio::fs;
 use uuid::Uuid;
 
@@ -191,16 +188,13 @@ impl RetainedDrainAdapter for ChainlinkOneMinuteCandlesDrain {
     fn spec(&self) -> &RetainedDrainSpec {
         &SPEC
     }
-    fn root(&self) -> &Path {
-        &self.root
-    }
     async fn export_chunk(
         &self,
         c: &DrainContext,
         ch: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let id = create_object(c, SPEC.key, SPEC.relation, ch).await?;
-        let staging = self.root.join(".staging").join(format!("{id}.parquet.tmp"));
+        let staging = c.staging_directory.join(format!("{id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, writer) = start_writer(staging.clone(), schema());
         let mut stream = sqlx::query_as::<_, Row>("SELECT source,symbol,open_timestamp,close_timestamp,provider_available_at,received_at,open_price,high_price,low_price,close_price,volume,volume_supported,payload_sha256::text AS payload_sha256,strategy_key,capture_artifact_id,ingested_at FROM market_data.chainlink_btcusd_one_minute_candles WHERE open_timestamp >= $1 AND open_timestamp < $2 ORDER BY open_timestamp,source,symbol")
@@ -225,12 +219,11 @@ impl RetainedDrainAdapter for ChainlinkOneMinuteCandlesDrain {
                 .map_err(|_| io_error("Parquet writer stopped"))?;
         }
         finish_writer(sender, writer).await?;
-        publish(c, &self.root, ch, id, staging, count).await
+        publish(c, ch, id, staging, count).await
     }
 }
 async fn publish(
     c: &DrainContext,
-    root: &Path,
     ch: &Chunk,
     id: Uuid,
     staging: PathBuf,
@@ -242,7 +235,7 @@ async fn publish(
         ch.range_start.format("%m"),
         ch.range_start.format("%d")
     );
-    let (sha, size) = publish_file(&staging, root, &rel, count).await?;
+    let (sha, size) = publish_file(c, &staging, &rel, count).await?;
     sqlx::query_as("UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,byte_size=$5,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status").bind(id).bind(count).bind(rel).bind(sha).bind(size).fetch_one(&c.pool).await.map_err(db_error)
 }
 #[async_trait]

@@ -17,10 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use sqlx::FromRow;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 use tokio::fs;
 use uuid::Uuid;
 const SPEC: RetainedDrainSpec = RetainedDrainSpec {
@@ -173,9 +170,6 @@ impl RetainedDrainAdapter for BinanceSpotL2SnapshotsDrain {
     fn spec(&self) -> &RetainedDrainSpec {
         &SPEC
     }
-    fn root(&self) -> &Path {
-        &self.root
-    }
     async fn source_count(
         &self,
         context: &DrainContext,
@@ -191,7 +185,7 @@ impl RetainedDrainAdapter for BinanceSpotL2SnapshotsDrain {
         ch: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let id = create_object(c, SPEC.key, SPEC.relation, ch).await?;
-        let staging = self.root.join(".staging").join(format!("{id}.parquet.tmp"));
+        let staging = c.staging_directory.join(format!("{id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, writer) = start_writer(staging.clone(), schema());
         let mut stream=sqlx::query_as::<_,Row>("SELECT source_timestamp,received_at,source,symbol,source_update_id,connection_epoch,sample_depth,bids,asks,book_sha256,sampling_policy,sampling_policy_sha256,payload_sha256,strategy_key,capture_artifact_id,ingested_at FROM market_data.binance_spot_btcusdt_l2_snapshots WHERE source_timestamp >= $1 AND source_timestamp < $2 ORDER BY source_timestamp,source_update_id,connection_epoch").bind(ch.range_start).bind(ch.range_end).fetch(&c.pool);
@@ -216,12 +210,11 @@ impl RetainedDrainAdapter for BinanceSpotL2SnapshotsDrain {
                 .map_err(|_| io_error("Parquet writer stopped"))?;
         }
         finish_writer(sender, writer).await?;
-        publish(c, &self.root, ch, id, staging, count).await
+        publish(c, ch, id, staging, count).await
     }
 }
 async fn publish(
     c: &DrainContext,
-    root: &Path,
     ch: &Chunk,
     id: Uuid,
     staging: PathBuf,
@@ -234,7 +227,7 @@ async fn publish(
         ch.range_start.format("%d"),
         c.lease_token
     );
-    let (sha, size) = publish_file(&staging, root, &rel, count).await?;
+    let (sha, size) = publish_file(c, &staging, &rel, count).await?;
     sqlx::query_as("UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,byte_size=$5,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status").bind(id).bind(count).bind(rel).bind(sha).bind(size).fetch_one(&c.pool).await.map_err(db_error)
 }
 #[async_trait]

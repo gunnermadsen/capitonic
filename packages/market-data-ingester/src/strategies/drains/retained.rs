@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration as StdDuration};
+use std::{sync::Arc, time::Duration as StdDuration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -10,8 +10,8 @@ use crate::domain::{
 };
 
 use super::common::{
-    archived_publications, db_error, existing_publication, invalid, preflight_lake_root,
-    reset_publication, verify_existing, verify_source_parity, Chunk, Publication,
+    archived_publications, db_error, existing_publication, invalid, reset_publication,
+    verify_existing, verify_source_parity, Chunk, Publication,
 };
 
 pub struct RetainedDrainSpec {
@@ -33,7 +33,6 @@ const CHUNK_REMOVAL_PACING: StdDuration = StdDuration::from_millis(100);
 #[async_trait]
 pub trait RetainedDrainAdapter: Send + Sync {
     fn spec(&self) -> &RetainedDrainSpec;
-    fn root(&self) -> &Path;
     async fn required_source_timestamp(
         &self,
         _context: &DrainContext,
@@ -197,16 +196,18 @@ pub async fn execute(
         request.cutoff,
         required_source_timestamp,
     );
-    preflight_lake_root(
-        adapter.root(),
-        work_chunks
-            .iter()
-            .map(|chunk| chunk.size_bytes)
-            .max()
-            .unwrap_or(0),
-    )
-    .await?;
-    fs::create_dir_all(adapter.root().join(".staging"))
+    context
+        .target
+        .preflight(
+            work_chunks
+                .iter()
+                .map(|chunk| chunk.size_bytes)
+                .max()
+                .unwrap_or(0),
+            &context.shutdown,
+        )
+        .await?;
+    fs::create_dir_all(&context.staging_directory)
         .await
         .map_err(super::common::io_error)?;
     let mut outcome = DrainOutcome {
@@ -228,23 +229,30 @@ pub async fn execute(
                 true,
             ));
         }
+        let mut verified_path = None;
         let publication = match existing_publication(&context, spec.key, &chunk).await? {
             Some(publication) => {
                 let source_count = adapter.source_count(&context, &chunk).await?;
-                let verified = verify_existing(adapter.root(), &publication).await;
+                let verified = verify_existing(&context, &publication).await;
                 if should_republish(source_count, publication.row_count, verified.is_ok()) {
-                    preflight_lake_root(adapter.root(), chunk.size_bytes).await?;
+                    context
+                        .target
+                        .preflight(chunk.size_bytes, &context.shutdown)
+                        .await?;
                     reset_publication(&context, &publication).await?;
                     objects_created += 1;
                     adapter.export_chunk(&context, &chunk).await?
                 } else {
-                    verified?;
+                    verified_path = Some(verified?);
                     verified_existing_objects += 1;
                     publication
                 }
             }
             None => {
-                preflight_lake_root(adapter.root(), chunk.size_bytes).await?;
+                context
+                    .target
+                    .preflight(chunk.size_bytes, &context.shutdown)
+                    .await?;
                 objects_created += 1;
                 adapter.export_chunk(&context, &chunk).await?
             }
@@ -271,12 +279,16 @@ pub async fn execute(
         outcome.objects_published += 1;
         outcome.bytes_written += publication.byte_size;
         if request.mode.removes_source_data() && chunk.range_end <= request.cutoff {
+            let verified_file = match verified_path {
+                Some(path) => path,
+                None => verify_existing(&context, &publication).await?,
+            };
             verify_source_parity(
                 &context,
                 spec.relation,
                 spec.time_column,
                 &chunk,
-                adapter.root(),
+                &verified_file,
                 &publication,
             )
             .await?;
