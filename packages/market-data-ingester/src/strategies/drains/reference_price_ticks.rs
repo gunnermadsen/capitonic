@@ -235,6 +235,10 @@ async fn publish(
 }
 #[async_trait]
 impl DrainWorkerStrategy for ReferencePriceTicksDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }

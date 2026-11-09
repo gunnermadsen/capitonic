@@ -1,4 +1,4 @@
-use crate::domain::{DrainOutcome, DrainRequest};
+use crate::domain::{DrainOutcome, DrainRequest, DrainStorageIdentity};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,7 @@ use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-const COLUMNS: &str = "job_id,strategy_key,strategy_contract_version,cutoff,dry_run,mode,status,required_worker_id,required_deployment,assigned_worker_id,lease_token,lease_expires_at,attempt,max_attempts,rows_exported,rows_removed,objects_published,bytes_written,summary,last_error_code,last_error_message,requested_at,started_at,completed_at,cancel_requested_at,updated_at";
+const COLUMNS: &str = "job_id,strategy_key,strategy_contract_version,cutoff,dry_run,mode,target,storage_identity,status,required_worker_id,required_deployment,assigned_worker_id,lease_token,lease_expires_at,attempt,max_attempts,rows_exported,rows_removed,objects_published,bytes_written,summary,last_error_code,last_error_message,requested_at,started_at,completed_at,cancel_requested_at,updated_at";
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DrainJobRecord {
@@ -16,6 +16,8 @@ pub struct DrainJobRecord {
     pub cutoff: DateTime<Utc>,
     pub dry_run: bool,
     pub mode: String,
+    pub target: String,
+    pub storage_identity: Option<sqlx::types::Json<DrainStorageIdentity>>,
     pub status: String,
     pub required_worker_id: Option<String>,
     pub required_deployment: Option<String>,
@@ -111,7 +113,9 @@ impl DrainRepository {
         &self,
         request: &DrainRequest,
         version: i32,
+        storage: &DrainStorageIdentity,
     ) -> Result<Option<DrainJobRecord>> {
+        request.validate_target()?;
         let mut transaction = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(&request.strategy_key)
@@ -126,7 +130,7 @@ impl DrainRepository {
         if active {
             return Ok(None);
         }
-        let q=format!("INSERT INTO ingester.drain_jobs (strategy_key,strategy_contract_version,cutoff,dry_run,mode,required_worker_id,required_deployment) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING {COLUMNS}");
+        let q=format!("INSERT INTO ingester.drain_jobs (strategy_key,strategy_contract_version,cutoff,dry_run,mode,required_worker_id,required_deployment,target,storage_identity) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING {COLUMNS}");
         let job = sqlx::query_as(&q)
             .bind(&request.strategy_key)
             .bind(version)
@@ -135,6 +139,8 @@ impl DrainRepository {
             .bind(request.mode.as_str())
             .bind(request.execution.required_worker_id.as_deref())
             .bind(request.execution.required_deployment.as_deref())
+            .bind(&request.target)
+            .bind(sqlx::types::Json(storage))
             .fetch_one(&mut *transaction)
             .await
             .context("submit drain job")?;

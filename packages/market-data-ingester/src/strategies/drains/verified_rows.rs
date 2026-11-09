@@ -524,11 +524,16 @@ async fn verify_source_rows(
 
 #[async_trait]
 impl DrainWorkerStrategy for VerifiedRowsDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }
 
     fn validate_request(&self, request: &DrainRequest) -> Result<(), DrainExecutionError> {
+        request.validate_target()?;
         if request.strategy_key != self.kind.key() {
             return Err(invalid(
                 "drain_strategy_mismatch",
@@ -695,6 +700,7 @@ mod tests {
             .days_query()
             .contains("ORDER BY t.decision_at,t.decision_id LIMIT 1"));
         let mut request = DrainRequest {
+            target: "ssd".into(),
             strategy_key: kind.key().into(),
             cutoff: Utc::now() - Duration::hours(11),
             dry_run: false,

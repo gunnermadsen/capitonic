@@ -189,6 +189,10 @@ impl RetainedDrainAdapter for PolymarketOrderbookArchiveEventsDrain {
 
 #[async_trait]
 impl DrainWorkerStrategy for PolymarketOrderbookArchiveEventsDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }

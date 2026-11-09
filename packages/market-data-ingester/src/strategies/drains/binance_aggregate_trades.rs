@@ -55,6 +55,10 @@ impl BinanceAggregateTradesDrain {
 
 #[async_trait]
 impl DrainWorkerStrategy for BinanceAggregateTradesDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }

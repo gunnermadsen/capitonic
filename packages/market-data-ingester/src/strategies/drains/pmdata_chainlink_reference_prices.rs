@@ -308,6 +308,10 @@ async fn publish(
 }
 #[async_trait]
 impl<const DIRECT: bool> DrainWorkerStrategy for ReferencePricesDrain<DIRECT> {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }

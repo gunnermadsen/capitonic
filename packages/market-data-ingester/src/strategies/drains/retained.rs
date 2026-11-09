@@ -77,6 +77,7 @@ pub fn validate(
     adapter: &dyn RetainedDrainAdapter,
     request: &DrainRequest,
 ) -> Result<(), DrainExecutionError> {
+    request.validate_target()?;
     let spec = adapter.spec();
     if request.strategy_key != spec.key {
         return Err(invalid(

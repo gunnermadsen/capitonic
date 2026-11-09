@@ -89,6 +89,7 @@ impl DrainWorkerRuntime {
             return;
         }
         let request = DrainRequest {
+            target: claim.job.target.clone(),
             strategy_key: claim.job.strategy_key.clone(),
             cutoff: claim.job.cutoff,
             dry_run: claim.job.dry_run,
@@ -114,6 +115,27 @@ impl DrainWorkerRuntime {
                 required_deployment: claim.job.required_deployment.clone(),
             },
         };
+        let storage_check = request.validate_target().and_then(|()| {
+            if let Some(expected) = &claim.job.storage_identity {
+                let actual =
+                    crate::domain::DrainStorageIdentity::from_environment(strategy.storage_root())?;
+                expected.verify_worker(&actual)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = storage_check {
+            let _ = self
+                .repository
+                .fail(
+                    claim.job.job_id,
+                    claim.lease_token,
+                    error.code,
+                    &error.message,
+                    false,
+                )
+                .await;
+            return;
+        }
         let execution_shutdown = shutdown.child_token();
         let active_read_pid = Arc::new(AtomicI32::new(0));
         let heartbeat_shutdown = execution_shutdown.clone();

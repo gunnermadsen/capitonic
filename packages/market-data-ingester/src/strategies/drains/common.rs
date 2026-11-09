@@ -134,22 +134,39 @@ pub async fn archived_publications(
     .map_err(db_error)
 }
 
+#[derive(FromRow)]
+struct StoredPublication {
+    #[sqlx(flatten)]
+    publication: Publication,
+    storage_matches: bool,
+}
+
 pub async fn existing_publication(
     context: &DrainContext,
     strategy_key: &str,
     chunk: &Chunk,
 ) -> Result<Option<Publication>, DrainExecutionError> {
-    let value = sqlx::query_as::<_, Publication>(
-        "SELECT object_id,row_count,relative_path,sha256::text,byte_size,status \
+    let value = sqlx::query_as::<_, StoredPublication>(
+        "SELECT object_id,row_count,relative_path,sha256::text,byte_size,status, \
+         (target='ssd' AND (storage_identity IS NULL OR COALESCE(storage_identity= \
+         (SELECT storage_identity FROM ingester.drain_jobs WHERE job_id=$4), false))) AS storage_matches \
          FROM ingester.drain_objects WHERE strategy_key=$1 AND source_chunk_schema=$2 \
          AND source_chunk_name=$3 AND status IN ('published','removed')",
     )
     .bind(strategy_key)
     .bind(&chunk.chunk_schema)
     .bind(&chunk.chunk_name)
+    .bind(context.job_id)
     .fetch_optional(&context.pool)
     .await
     .map_err(db_error)?;
+    if value.as_ref().is_some_and(|item| !item.storage_matches) {
+        return Err(invalid(
+            "drain_receipt_storage_mismatch",
+            "existing publication belongs to another storage or source identity",
+        ));
+    }
+    let value = value.map(|item| item.publication);
     if value.as_ref().is_some_and(|item| item.status == "removed") {
         return Err(invalid(
             "drain_chunk_already_removed",

@@ -20,7 +20,7 @@ pub use backfill::{
 pub use dataset::*;
 pub use drain::{
     DrainContext, DrainDescriptor, DrainExecutionError, DrainMode, DrainOutcome, DrainRequest,
-    DrainWorkerStrategy,
+    DrainStorageIdentity, DrainWorkerStrategy,
 };
 pub use gap::{DataGap, GapStatus};
 pub use profile::{DesiredState, HealthStatus, IngesterProfile, ObservedState};

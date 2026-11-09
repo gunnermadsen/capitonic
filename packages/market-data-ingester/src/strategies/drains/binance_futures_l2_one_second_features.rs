@@ -27,6 +27,10 @@ impl BinanceFuturesL2OneSecondFeaturesDrain {
 }
 #[async_trait]
 impl DrainWorkerStrategy for BinanceFuturesL2OneSecondFeaturesDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        self.0.storage_root()
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         self.0.descriptor()
     }
