@@ -35,3 +35,11 @@ apiIngress:
 externalSecrets:
   enabled: false
 credentialRevisions: {}
+# S3 destination; provision the bucket before submitting S3 drain jobs.
+drainS3:
+  region: us-west-2
+  bucket: ""
+  prefix: verified-drains
+drainS3Credentials:
+  # Empty uses the AWS SDK credential chain, including workload roles.
+  secretName: ""

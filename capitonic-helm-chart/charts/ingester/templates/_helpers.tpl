@@ -33,4 +33,5 @@
 - {name: INGESTER_BTC_MARKET_REFERENCE_EVIDENCE_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/polymarket/btc-market-reference-evidence}
 - {name: INGESTER_BTC_FIVE_MINUTE_CONTRACT_PAYLOAD_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/market-data/btc-five-minute-contract-payload}
 - {name: INGESTER_BTC_FIVE_MINUTE_RESOLUTION_PAYLOAD_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/market-data/btc-five-minute-resolution-payload}
+- {name: INGESTER_DRAIN_S3, value: {{ .Values.drainS3 | toJson | quote }}}
 {{- end -}}
