@@ -38,66 +38,19 @@ fn default_drain_target() -> String {
 
 impl DrainRequest {
     pub fn validate_target(&self) -> Result<(), DrainExecutionError> {
-        if self.target != "ssd" {
+        if !matches!(self.target.as_str(), "ssd" | "s3") {
             return Err(DrainExecutionError::new(
                 "drain_target_unavailable",
-                "only the ssd drain target is available; S3 publication is not enabled",
+                "drain target must be ssd or s3",
                 false,
             ));
         }
-        Ok(())
-    }
-}
-
-/// A job's storage binding, captured at admission rather than recomputed on retry.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct DrainStorageIdentity {
-    pub filesystem_root: std::path::PathBuf,
-    pub source_environment: Option<String>,
-    pub source_instance: Option<String>,
-}
-
-impl DrainStorageIdentity {
-    pub fn from_environment(root: &std::path::Path) -> Result<Self, DrainExecutionError> {
-        Self::new(
-            root,
-            std::env::var("INGESTER_SOURCE_ENVIRONMENT").ok(),
-            std::env::var("INGESTER_DEPLOYMENT_ID").ok(),
-        )
-    }
-
-    fn new(
-        root: &std::path::Path,
-        source_environment: Option<String>,
-        source_instance: Option<String>,
-    ) -> Result<Self, DrainExecutionError> {
-        if !root.is_absolute()
-            || source_environment
-                .as_deref()
-                .is_some_and(|value| !matches!(value, "development" | "production"))
-            || source_instance
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
+        if self.target == "ssd"
+            && std::env::var("INGESTER_SOURCE_ENVIRONMENT").as_deref() == Ok("production")
         {
             return Err(DrainExecutionError::new(
-                "drain_storage_identity_invalid",
-                "drain storage requires an absolute root and valid source identity",
-                false,
-            ));
-        }
-        Ok(Self {
-            filesystem_root: root.to_owned(),
-            source_environment,
-            source_instance,
-        })
-    }
-
-    pub fn verify_worker(&self, actual: &Self) -> Result<(), DrainExecutionError> {
-        if self != actual {
-            return Err(DrainExecutionError::new(
-                "drain_storage_identity_mismatch",
-                "worker storage or source identity differs from the admitted drain job",
+                "drain_target_unavailable",
+                "production drains require target=s3",
                 false,
             ));
         }
@@ -128,6 +81,7 @@ pub struct DrainDescriptor {
 #[derive(Clone)]
 pub struct DrainContext {
     pub target: Arc<dyn super::DrainTargetAdapter>,
+    pub target_id: String,
     pub staging_directory: std::path::PathBuf,
     pub pool: PgPool,
     pub job_id: Uuid,
@@ -236,7 +190,7 @@ mod tests {
         let request: DrainRequest = serde_json::from_value(base.clone()).unwrap();
         assert_eq!(request.target, "ssd");
         request.validate_target().unwrap();
-        for target in ["s3-development", "s3-production", "s3", "", "unknown"] {
+        for target in ["s3-development", "s3-production", "", "unknown"] {
             for mode in ["reconcile", "drain"] {
                 for dry_run in [false, true] {
                     let mut value = base.clone();
@@ -250,37 +204,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn persisted_storage_rejects_destination_and_source_drift() {
-        use super::DrainStorageIdentity;
-        use std::path::Path;
-        let original = DrainStorageIdentity::new(
-            Path::new("/archive/dataset"),
-            Some("development".into()),
-            Some("dev-db".into()),
-        )
-        .unwrap();
-        let persisted: DrainStorageIdentity =
-            serde_json::from_value(serde_json::to_value(&original).unwrap()).unwrap();
-        persisted.verify_worker(&original).unwrap();
-        let mut changed = original.clone();
-        changed.filesystem_root = "/another/archive".into();
-        assert!(persisted.verify_worker(&changed).is_err());
-        changed = original.clone();
-        changed.source_environment = Some("production".into());
-        assert!(persisted.verify_worker(&changed).is_err());
-        changed = original.clone();
-        changed.source_instance = Some("restored-db".into());
-        assert!(persisted.verify_worker(&changed).is_err());
-        assert!(DrainStorageIdentity::new(Path::new("relative"), None, None).is_err());
-        assert!(
-            DrainStorageIdentity::new(Path::new("/archive"), Some("typo".into()), None).is_err()
-        );
-        assert!(DrainStorageIdentity::new(Path::new("/archive"), None, Some(" ".into())).is_err());
-        let unknown = DrainStorageIdentity::new(Path::new("/archive"), None, None).unwrap();
-        assert!(unknown.source_environment.is_none());
-        assert!(unknown.source_instance.is_none());
     }
 }

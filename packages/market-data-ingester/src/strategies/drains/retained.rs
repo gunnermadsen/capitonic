@@ -299,6 +299,7 @@ pub async fn execute(
                 _ = tokio::time::sleep(CHUNK_REMOVAL_PACING) => {}
             }
         }
+        super::common::release_materialized(&context).await?;
     }
     outcome.summary = json!({
         "cutoff": request.cutoff,
@@ -315,6 +316,18 @@ pub async fn execute(
         "ssd_complete_through": chunks.iter().filter(|chunk| chunk.range_end <= snapshot_at).map(|chunk| chunk.range_end).max().or_else(|| archived.iter().map(|item| item.source_end).max()),
         "verified_existing_objects": verified_existing_objects,
     });
+    if context.target_id != "ssd" {
+        if let Some(summary) = outcome.summary.as_object_mut() {
+            for (old, new) in [
+                ("ssd_complete_from", "archive_complete_from"),
+                ("ssd_complete_through", "archive_complete_through"),
+            ] {
+                if let Some(value) = summary.remove(old) {
+                    summary.insert(new.into(), value);
+                }
+            }
+        }
+    }
     Ok(outcome)
 }
 

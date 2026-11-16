@@ -57,6 +57,7 @@ async fn empty_closed_chunk_can_publish_verified_parquet() {
         target: std::sync::Arc::new(
             crate::strategies::drains::targets::FilesystemDrainTarget::new(root.clone()),
         ),
+        target_id: "ssd".into(),
         staging_directory: root.join(".staging"),
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@localhost/unused")

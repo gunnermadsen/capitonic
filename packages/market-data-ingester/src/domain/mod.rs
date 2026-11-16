@@ -4,7 +4,9 @@ mod artifact;
 mod backfill;
 mod dataset;
 mod drain;
+mod drain_storage;
 mod drain_target;
+pub use drain_storage::{resolve_drain_storage, S3DrainDestination};
 pub use drain_target::{ArchiveIntegrity, DrainTargetAdapter};
 mod gap;
 mod profile;
@@ -22,7 +24,7 @@ pub use backfill::{
 pub use dataset::*;
 pub use drain::{
     DrainContext, DrainDescriptor, DrainExecutionError, DrainMode, DrainOutcome, DrainRequest,
-    DrainStorageIdentity, DrainWorkerStrategy,
+    DrainWorkerStrategy,
 };
 pub use gap::{DataGap, GapStatus};
 pub use profile::{DesiredState, HealthStatus, IngesterProfile, ObservedState};

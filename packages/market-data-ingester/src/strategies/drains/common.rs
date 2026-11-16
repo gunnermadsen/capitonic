@@ -125,10 +125,19 @@ pub async fn archived_publications(
     strategy_key: &str,
 ) -> Result<Vec<ArchivedPublication>, DrainExecutionError> {
     sqlx::query_as(
-        "SELECT source_start,source_end FROM ingester.drain_objects WHERE strategy_key=$1 \
-         AND status IN ('published','removed') ORDER BY source_start,source_end,object_id",
+        "SELECT object.source_start,object.source_end FROM ingester.drain_objects object \
+         JOIN ingester.drain_jobs archived_job ON archived_job.job_id=object.job_id \
+         JOIN ingester.drain_jobs current_job ON current_job.job_id=$3 \
+         WHERE object.strategy_key=$1 \
+         AND COALESCE(archived_job.summary->'drain_storage'->>'target','ssd')=$2 \
+         AND ($2='ssd' \
+              OR archived_job.summary->'drain_storage'=current_job.summary->'drain_storage') \
+         AND object.status IN ('published','removed') \
+         ORDER BY object.source_start,object.source_end,object.object_id",
     )
     .bind(strategy_key)
+    .bind(&context.target_id)
+    .bind(context.job_id)
     .fetch_all(&context.pool)
     .await
     .map_err(db_error)
@@ -147,23 +156,30 @@ pub async fn existing_publication(
     chunk: &Chunk,
 ) -> Result<Option<Publication>, DrainExecutionError> {
     let value = sqlx::query_as::<_, StoredPublication>(
-        "SELECT object_id,row_count,relative_path,sha256::text,byte_size,status, \
-         (target='ssd' AND (storage_identity IS NULL OR COALESCE(storage_identity= \
-         (SELECT storage_identity FROM ingester.drain_jobs WHERE job_id=$4), false))) AS storage_matches \
-         FROM ingester.drain_objects WHERE strategy_key=$1 AND source_chunk_schema=$2 \
-         AND source_chunk_name=$3 AND status IN ('published','removed')",
+        "SELECT object.object_id,object.row_count,object.relative_path,object.sha256::text, \
+         object.byte_size,object.status, \
+         (COALESCE(archived_job.summary->'drain_storage'->>'target','ssd')=$5 \
+          AND ($5='ssd' \
+               OR COALESCE(archived_job.summary->'drain_storage'= \
+                  current_job.summary->'drain_storage',false))) AS storage_matches \
+         FROM ingester.drain_objects object \
+         JOIN ingester.drain_jobs archived_job ON archived_job.job_id=object.job_id \
+         JOIN ingester.drain_jobs current_job ON current_job.job_id=$4 \
+         WHERE object.strategy_key=$1 AND object.source_chunk_schema=$2 \
+         AND object.source_chunk_name=$3 AND object.status IN ('published','removed')",
     )
     .bind(strategy_key)
     .bind(&chunk.chunk_schema)
     .bind(&chunk.chunk_name)
     .bind(context.job_id)
+    .bind(&context.target_id)
     .fetch_optional(&context.pool)
     .await
     .map_err(db_error)?;
     if value.as_ref().is_some_and(|item| !item.storage_matches) {
         return Err(invalid(
             "drain_receipt_storage_mismatch",
-            "existing publication belongs to another storage or source identity",
+            "existing publication belongs to another storage destination",
         ));
     }
     let value = value.map(|item| item.publication);
@@ -1025,4 +1041,16 @@ mod source_parity_tests {
         assert_eq!(actual, expected);
         fs::remove_file(path).await.unwrap();
     }
+}
+
+/// S3 materialization is temporary; permanent SSD archives are never removed here.
+pub async fn release_materialized(context: &DrainContext) -> Result<(), DrainExecutionError> {
+    if context.target_id != "ssd" {
+        match fs::remove_file(context.staging_directory.join("verified.parquet")).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(())
 }

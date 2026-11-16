@@ -667,6 +667,7 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                 if request.mode == DrainMode::Drain {
                     outcome.rows_removed += self.remove_day(&context, &publication).await?;
                 }
+                super::common::release_materialized(&context).await?;
             }
             if !matches!(self.kind, VerifiedRowKind::StrategyDecisions) {
                 break;

@@ -280,11 +280,17 @@ async fn submit_drain(
     strategy
         .validate_request(&request)
         .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message))?;
-    let storage = crate::domain::DrainStorageIdentity::from_environment(strategy.storage_root())
-        .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message))?;
+    let storage = crate::domain::resolve_drain_storage(&request).map_err(|e| {
+        tracing::warn!(strategy_key=%request.strategy_key,storage_target=%request.target,error_code=e.code,error=%e.message,"drain destination unavailable at admission");
+        ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message)
+    })?;
     let job = state
         .drains
-        .submit(&request, strategy.descriptor().contract_version, &storage)
+        .submit(
+            &request,
+            strategy.descriptor().contract_version,
+            storage.as_ref(),
+        )
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| {
