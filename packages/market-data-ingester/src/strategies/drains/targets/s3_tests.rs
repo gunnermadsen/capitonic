@@ -15,6 +15,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const SOURCE_FILE: &str = "verified-chunks-v1/year=2026/month=10/day=28/file.parquet";
+
 #[derive(Debug)]
 struct Reply {
     method: &'static str,
@@ -118,12 +120,12 @@ async fn upload_is_conditional_and_materialization_checks_remote_bytes() {
     );
     let shutdown = CancellationToken::new();
     target
-        .publish(&staged, "file.parquet", &integrity(bytes), &shutdown)
+        .publish(&staged, SOURCE_FILE, &integrity(bytes), &shutdown)
         .await
         .unwrap();
     assert!(!staged.exists());
     let path = target
-        .materialize_verified("file.parquet", &integrity(bytes), dir.path(), &shutdown)
+        .materialize_verified(SOURCE_FILE, &integrity(bytes), dir.path(), &shutdown)
         .await
         .unwrap();
     assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
@@ -142,7 +144,7 @@ async fn conflicting_remote_bytes_fail_without_overwrite_or_staging_removal() {
     let error = target
         .publish(
             &staged,
-            "file.parquet",
+            SOURCE_FILE,
             &integrity(b"good"),
             &CancellationToken::new(),
         )
@@ -172,14 +174,14 @@ async fn failed_upload_and_cancelled_upload_cannot_succeed() {
     );
     let shutdown = CancellationToken::new();
     let error = target
-        .publish(&staged, "file.parquet", &integrity(b"good"), &shutdown)
+        .publish(&staged, SOURCE_FILE, &integrity(b"good"), &shutdown)
         .await
         .unwrap_err();
     assert_eq!(error.code, "drain_s3_request_failed");
     assert!(error.retryable);
     assert!(staged.exists());
     target
-        .publish(&staged, "file.parquet", &integrity(b"good"), &shutdown)
+        .publish(&staged, SOURCE_FILE, &integrity(b"good"), &shutdown)
         .await
         .unwrap();
     assert!(!staged.exists());
@@ -188,7 +190,7 @@ async fn failed_upload_and_cancelled_upload_cannot_succeed() {
     let shutdown = CancellationToken::new();
     shutdown.cancel();
     assert!(target
-        .publish(&staged, "file.parquet", &integrity(b"good"), &shutdown)
+        .publish(&staged, SOURCE_FILE, &integrity(b"good"), &shutdown)
         .await
         .is_err());
     assert!(replay.0.lock().unwrap().is_empty());
@@ -206,7 +208,7 @@ async fn retry_reuses_matching_object_without_uploading() {
     target
         .publish(
             &staged,
-            "file.parquet",
+            SOURCE_FILE,
             &integrity(b"good"),
             &CancellationToken::new(),
         )
@@ -235,7 +237,7 @@ async fn multipart_completion_is_conditional_and_verified() {
     target
         .publish(
             &staged,
-            "file.parquet",
+            SOURCE_FILE,
             &integrity(&bytes),
             &CancellationToken::new(),
         )

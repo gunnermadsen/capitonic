@@ -42,11 +42,15 @@ fn resolve(
     if !safe_component(&request.strategy_key) {
         return Err(invalid("invalid drain strategy path component"));
     }
-    destination.prefix = format!(
-        "{}/{}",
-        destination.prefix.trim_end_matches('/'),
-        request.strategy_key
-    );
+    destination.prefix = if destination.prefix.is_empty() {
+        request.strategy_key.clone()
+    } else {
+        format!(
+            "{}/{}",
+            destination.prefix.trim_end_matches('/'),
+            request.strategy_key
+        )
+    };
     destination.validate()?;
     Ok(Some(destination))
 }
@@ -91,7 +95,14 @@ impl S3DrainDestination {
         {
             return Err(invalid("invalid S3 archive key or checksum"));
         }
-        Ok(format!("{}/{relative}.{sha256}.parquet", self.prefix))
+        let date = relative
+            .rsplit_once('/')
+            .and_then(|(partition, _)| partition.rsplit_once("/year="))
+            .and_then(|(_, date)| {
+                chrono::NaiveDate::parse_from_str(date, "%Y/month=%m/day=%d").ok()
+            })
+            .ok_or_else(|| invalid("missing or invalid S3 source date partition"))?;
+        Ok(format!("{}/date={date}/{sha256}.parquet", self.prefix))
     }
 }
 
@@ -100,18 +111,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn s3_destination_rejects_unsafe_keys() {
+    fn s3_keys_use_the_product_prefix_and_source_date() {
         let destination = S3DrainDestination {
             bucket: "archive-dev".into(),
             region: "us-west-2".into(),
-            prefix: "verified-drains/dataset".into(),
+            prefix: "dataset".into(),
         };
         assert!(destination
             .object_key("../escape", &"a".repeat(64))
             .is_err());
-        assert!(destination
-            .object_key("day/file.parquet", &"a".repeat(64))
-            .is_ok());
+        let sha = "a".repeat(64);
+        assert!(destination.object_key("day/file.parquet", &sha).is_err());
+        for layout in [
+            "verified-chunks-v1",
+            "verified-rows-v1",
+            "provider=binance_spot/dataset=aggregate_trades/symbol=BTCUSDT",
+        ] {
+            let path = format!("{layout}/year=2026/month=10/day=28/file.parquet");
+            assert_eq!(
+                destination.object_key(&path, &sha).unwrap(),
+                format!("dataset/date=2026-10-28/{sha}.parquet")
+            );
+        }
     }
 
     #[test]
@@ -128,7 +149,15 @@ mod tests {
             );
             request.mode = super::super::DrainMode::Drain;
             let config = r#"{"bucket":"archive-dev","region":"us-west-2","prefix":"drains"}"#;
-            assert!(resolve(&request, Some(config)).unwrap().is_some());
+            assert_eq!(
+                resolve(&request, Some(config)).unwrap().unwrap().prefix,
+                "drains/dataset"
+            );
+            let root = r#"{"bucket":"archive-dev","region":"us-west-2","prefix":""}"#;
+            assert_eq!(
+                resolve(&request, Some(root)).unwrap().unwrap().prefix,
+                "dataset"
+            );
             assert!(resolve(&request, Some("{}")).is_err());
             assert!(resolve(&request, None).is_err());
         }
