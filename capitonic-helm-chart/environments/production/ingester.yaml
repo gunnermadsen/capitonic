@@ -1,4 +1,7 @@
 environment: production
+drainS3:
+  bucket: ""
+  prefix: verified-drains
 image: 192200846560.dkr.ecr.eu-west-1.amazonaws.com/capitonic/ingester:v1.3.4-rc.0
 imagePullPolicy: IfNotPresent
 imagePullSecrets:
