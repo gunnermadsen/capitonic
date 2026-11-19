@@ -43,6 +43,7 @@ struct ScaleMetadata {
 
 #[derive(Deserialize)]
 struct ScaleSpec {
+    #[serde(default)]
     replicas: i32,
 }
 
@@ -207,7 +208,19 @@ fn desired_replicas(demand: i64, minimum: i32, maximum: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::desired_replicas;
+    use super::{desired_replicas, Scale};
+
+    #[test]
+    fn decodes_zero_worker_scale_when_replicas_is_omitted() {
+        let scale: Scale = serde_json::from_value(serde_json::json!({
+            "metadata": { "resourceVersion": "1223753" },
+            "spec": {},
+            "status": { "replicas": 0 }
+        }))
+        .unwrap();
+
+        assert_eq!(scale.spec.replicas, 0);
+    }
 
     #[test]
     fn demand_respects_worker_floor_and_ceiling() {
