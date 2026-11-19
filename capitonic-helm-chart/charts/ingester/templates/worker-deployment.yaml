@@ -99,12 +99,16 @@ spec:
           resources:
 {{ toYaml .Values.worker.resources | indent 12 }}
           volumeMounts:
+{{- if ne .Values.environment "development" }}
             - {name: archives, mountPath: /var/lib/capitonic-data}
+{{- end }}
             - {name: pmxt-cache, mountPath: /var/lib/pmxt-cache}
           securityContext:
             allowPrivilegeEscalation: false
       volumes:
+{{- if ne .Values.environment "development" }}
         - name: archives
           persistentVolumeClaim: {claimName: ingester-archives}
+{{- end }}
         - name: pmxt-cache
           emptyDir: {}
