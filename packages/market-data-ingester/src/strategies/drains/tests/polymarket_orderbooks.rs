@@ -6,6 +6,7 @@ use super::{PolymarketOrderbooksDrain, KEY, RETENTION_DAYS};
 
 fn request(cutoff: chrono::DateTime<Utc>) -> DrainRequest {
     DrainRequest {
+        start: None,
         target: "ssd".into(),
         strategy_key: KEY.into(),
         cutoff,

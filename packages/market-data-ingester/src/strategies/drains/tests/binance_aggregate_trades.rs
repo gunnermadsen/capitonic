@@ -7,6 +7,7 @@ use crate::domain::{DrainMode, DrainRequest, DrainWorkerStrategy, ExecutionSelec
 fn only_the_registered_relation_is_accepted() {
     let adapter = BinanceAggregateTradesDrain::from_environment().unwrap();
     let request = DrainRequest {
+        start: None,
         target: "ssd".into(),
         strategy_key: "market_data.anything".into(),
         cutoff: Utc::now(),
@@ -33,6 +34,7 @@ fn partial_historical_cutoff_is_valid_for_aggregate_trades() {
     assert_eq!(super::SPEC.retention_days, Some(0));
     let adapter = BinanceAggregateTradesDrain::from_environment().unwrap();
     let request = DrainRequest {
+        start: None,
         target: "ssd".into(),
         strategy_key: "binance_spot_btcusdt_aggregate_trades".into(),
         cutoff: Utc::now() - Duration::days(2),

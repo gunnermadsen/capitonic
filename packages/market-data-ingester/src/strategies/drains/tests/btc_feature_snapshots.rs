@@ -18,6 +18,7 @@ fn export_slices_cover_chunk_without_overlap() {
 fn permits_draining_all_closed_feature_chunks() {
     let adapter = BtcFeatureSnapshotsDrain::from_environment().unwrap();
     let request = DrainRequest {
+        start: None,
         target: "ssd".into(),
         strategy_key: adapter.descriptor().strategy_key.to_string(),
         cutoff: Utc::now() - Duration::minutes(1),

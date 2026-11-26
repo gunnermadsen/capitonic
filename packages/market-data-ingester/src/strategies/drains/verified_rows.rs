@@ -146,6 +146,15 @@ impl VerifiedRowKind {
         DateTime::from_timestamp(cutoff.timestamp().div_euclid(seconds) * seconds, 0).unwrap()
     }
 
+    fn first_full_window(self, start: DateTime<Utc>) -> DateTime<Utc> {
+        let floor = self.closed_cutoff(start);
+        if start == floor {
+            floor
+        } else {
+            floor + self.window()
+        }
+    }
+
     fn window_name(self, start: DateTime<Utc>) -> String {
         match self {
             Self::StrategyDecisions => start.format("%Y-%m-%dT%H:%MZ").to_string(),
@@ -579,9 +588,12 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                 .map_err(db_error)?;
         let cutoff = request.cutoff.min(requested_at);
         let closed = self.kind.closed_cutoff(cutoff);
+        let start = request.start.map_or(DateTime::UNIX_EPOCH, |start| {
+            self.kind.first_full_window(start)
+        });
         let query = self.days_query();
         let mut days: Vec<(DateTime<Utc>, i64)> = sqlx::query_as(&query)
-            .bind(DateTime::<Utc>::from_timestamp(0, 0).unwrap())
+            .bind(start)
             .bind(closed)
             .fetch_all(&context.pool)
             .await
@@ -717,6 +729,7 @@ mod tests {
             .days_query()
             .contains("ORDER BY t.decision_at,t.decision_id LIMIT 1"));
         let mut request = DrainRequest {
+            start: None,
             target: "ssd".into(),
             strategy_key: kind.key().into(),
             cutoff: Utc::now() - Duration::hours(11),
@@ -731,6 +744,12 @@ mod tests {
         request.cutoff = Utc::now() - Duration::hours(12) - Duration::seconds(1);
         drain.validate_request(&request).unwrap();
         let daily = VerifiedRowKind::MarketPayload;
+        let midnight = daily.closed_cutoff(cutoff);
+        assert_eq!(daily.first_full_window(midnight), midnight);
+        assert_eq!(
+            daily.first_full_window(cutoff),
+            midnight + Duration::days(1)
+        );
         assert_eq!(daily.window_name(daily.closed_cutoff(cutoff)), "2026-10-03");
     }
 

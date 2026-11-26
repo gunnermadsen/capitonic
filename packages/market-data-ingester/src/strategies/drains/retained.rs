@@ -134,7 +134,7 @@ pub async fn execute(
     .map_err(db_error)?;
     let copyable: Vec<_> = chunks
         .iter()
-        .filter(|chunk| chunk.range_end <= snapshot_at)
+        .filter(|chunk| copyable_chunk(chunk, snapshot_at, request.start, request.cutoff))
         .cloned()
         .collect();
     let required_source_timestamp = if request.mode.removes_source_data() {
@@ -181,7 +181,7 @@ pub async fn execute(
                 "eligible_chunks": eligible,
                 "eligible_chunk_ranges": eligible_chunks,
                 "mode": request.mode,
-                "open_chunks": chunks.len() - copyable.len(),
+                "open_chunks": chunks.iter().filter(|chunk| chunk.range_end > snapshot_at).count(),
                 "relation": spec.relation,
                 "retained_chunks": chunks.len() - removable,
                 "retention_days": spec.retention_days,
@@ -329,6 +329,16 @@ pub async fn execute(
         }
     }
     Ok(outcome)
+}
+
+fn copyable_chunk(
+    chunk: &Chunk,
+    snapshot_at: DateTime<Utc>,
+    start: Option<DateTime<Utc>>,
+    cutoff: DateTime<Utc>,
+) -> bool {
+    chunk.range_end <= snapshot_at
+        && start.is_none_or(|start| chunk.range_start >= start && chunk.range_end <= cutoff)
 }
 
 fn should_republish(source_count: Option<i64>, published_count: i64, file_valid: bool) -> bool {
@@ -481,6 +491,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
+        let start = chunks[1].range_start;
+        let end = chunks[1].range_end;
+        let selected: Vec<_> = chunks
+            .iter()
+            .filter(|c| super::copyable_chunk(c, end, Some(start), end))
+            .collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].chunk_name, "chunk_1");
+        assert!(!super::copyable_chunk(
+            &chunks[1],
+            end,
+            Some(start + Duration::seconds(1)),
+            end
+        ));
+        assert!(!super::copyable_chunk(
+            &chunks[1],
+            end,
+            Some(start),
+            end - Duration::seconds(1)
+        ));
+        assert!(!super::copyable_chunk(&chunks[1], start, Some(start), end));
         let drain = chunks_to_process(chunks.clone(), DrainMode::Drain, cutoff, None);
         assert_eq!(drain.len(), 1);
         assert_eq!(drain[0].range_end, cutoff);

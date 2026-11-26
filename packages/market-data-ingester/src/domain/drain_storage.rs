@@ -30,13 +30,6 @@ fn resolve(
     settings: Option<&str>,
 ) -> Result<Option<S3DrainDestination>, DrainExecutionError> {
     let settings = settings.ok_or_else(|| invalid("S3 drain destination is not configured"))?;
-    if request.mode != super::DrainMode::Drain {
-        return Err(DrainExecutionError::new(
-            "s3_drain_requires_move",
-            "S3 requires mode=drain",
-            false,
-        ));
-    }
     let mut destination: S3DrainDestination =
         serde_json::from_str(settings).map_err(|_| invalid("invalid S3 drain destination"))?;
     if !safe_component(&request.strategy_key) {
@@ -136,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn s3_requires_move_including_dry_runs() {
+    fn s3_reconcile_requires_a_bounded_range_including_dry_runs() {
         for dry_run in [false, true] {
             let mut request: DrainRequest = serde_json::from_value(serde_json::json!({
                 "target":"s3", "mode":"reconcile", "dry_run":dry_run,
@@ -144,10 +137,17 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                resolve(&request, Some("{} data")).unwrap_err().code,
-                "s3_drain_requires_move"
+                request.validate_target().unwrap_err().code,
+                "drain_copy_range_invalid"
             );
+            request.start = Some(request.cutoff);
+            assert!(request.validate_target().is_err());
+            request.start = Some(request.cutoff - chrono::Duration::days(1));
+            request.validate_target().unwrap();
             request.mode = super::super::DrainMode::Drain;
+            assert!(request.validate_target().is_err());
+            request.start = None;
+            request.validate_target().unwrap();
             let config = r#"{"bucket":"archive-dev","region":"us-west-2","prefix":"drains"}"#;
             assert_eq!(
                 resolve(&request, Some(config)).unwrap().unwrap().prefix,

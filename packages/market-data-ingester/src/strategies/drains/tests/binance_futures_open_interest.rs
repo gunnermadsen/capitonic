@@ -12,6 +12,7 @@ fn exposes_complete_schema_and_one_day_retention() {
         "market_data.binance_futures_btcusdt_open_interest"
     );
     let request = DrainRequest {
+        start: None,
         target: "ssd".into(),
         strategy_key: adapter.descriptor().strategy_key.to_string(),
         cutoff: Utc::now() - Duration::hours(23),

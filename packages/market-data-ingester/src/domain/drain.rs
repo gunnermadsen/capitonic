@@ -25,6 +25,8 @@ pub struct DrainRequest {
     #[serde(default = "default_drain_target")]
     pub target: String,
     pub strategy_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<DateTime<Utc>>,
     pub cutoff: DateTime<Utc>,
     pub dry_run: bool,
     pub mode: DrainMode,
@@ -51,6 +53,14 @@ impl DrainRequest {
             return Err(DrainExecutionError::new(
                 "drain_target_unavailable",
                 "production drains require target=s3",
+                false,
+            ));
+        }
+        let s3_copy = self.target == "s3" && self.mode == DrainMode::Reconcile;
+        if s3_copy != self.start.is_some() || self.start.is_some_and(|start| start >= self.cutoff) {
+            return Err(DrainExecutionError::new(
+                "drain_copy_range_invalid",
+                "start is required only for S3 reconcile and must precede cutoff",
                 false,
             ));
         }

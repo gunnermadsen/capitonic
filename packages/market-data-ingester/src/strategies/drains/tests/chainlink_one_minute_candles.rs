@@ -5,6 +5,7 @@ use chrono::{Duration, Utc};
 fn preserves_two_day_retention() {
     let adapter = ChainlinkOneMinuteCandlesDrain::from_environment().unwrap();
     let request = DrainRequest {
+        start: None,
         target: "ssd".into(),
         strategy_key: adapter.descriptor().strategy_key.to_string(),
         cutoff: Utc::now() - Duration::days(1),

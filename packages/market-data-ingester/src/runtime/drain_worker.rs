@@ -91,6 +91,7 @@ impl DrainWorkerRuntime {
         let request = DrainRequest {
             target: claim.job.target.clone(),
             strategy_key: claim.job.strategy_key.clone(),
+            start: claim.job.start,
             cutoff: claim.job.cutoff,
             dry_run: claim.job.dry_run,
             mode: match claim.job.mode.as_str() {
@@ -117,13 +118,6 @@ impl DrainWorkerRuntime {
         };
         let storage_check = request.validate_target().and_then(|()| {
             let s3 = claim.job.s3_destination.as_ref();
-            if s3.is_some() && request.mode != crate::domain::DrainMode::Drain {
-                return Err(DrainExecutionError::new(
-                    "s3_drain_requires_move",
-                    "S3 requires mode=drain",
-                    false,
-                ));
-            }
             if (request.target == "s3") != s3.is_some() {
                 return Err(DrainExecutionError::new(
                     "drain_destination_invalid",
