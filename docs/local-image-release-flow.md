@@ -33,6 +33,8 @@ scripts/local-image-cd.sh deploy <component>
 
 Local CD updates only the exact local chart image pin; for ingester it also pins the immutable image ID and embedded Git revision. The candidate's `vX.Y.Z` base must match the base-only chart `appVersion`. Local CD changes neither `appVersion` nor the Helm chart's own `version`. Confirm the running pods use the selected image ID and that CD's recovery checks pass. When validating another branch in the same cycle, preserve earlier deployed chart pins and their source lineage so the next chart does not regress an image. Branch integration between validations remains a deliberate source-control action.
 
+For a dev drain test, run `scripts/local-image-cd.sh deploy ingester --skip-runtime-health` on the `rancher-desktop` context. This skips realtime profile recovery, feed advancement, bot routes and trading heartbeats for this invocation, including rollback verification. CD still checks the image, pod readiness, worker capacity, migration state and enabled process IDs. Verify the drain separately through the master API. Lack of fresh exchange data does not prevent testing historical rows.
+
 ## Integration branch: development publication
 
 Before preparing a release, reconcile outstanding production admission commits into integration, preserving deployed image digests and secret-version pins. Production accepts qualified development promotions and scoped CD admission commits; reconcile generated production commits back into integration after deployment.
