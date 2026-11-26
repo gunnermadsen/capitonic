@@ -3769,6 +3769,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rust_decimal",
  "rustix",
+ "rustls 0.23.40",
  "serde",
  "serde_json",
  "serde_yaml_ng",
