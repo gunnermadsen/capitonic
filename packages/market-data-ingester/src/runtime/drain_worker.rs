@@ -155,11 +155,10 @@ impl DrainWorkerRuntime {
             .as_ref()
             .map(|destination| destination.0.clone());
         let staging_directory = if remote.is_some() {
-            strategy
-                .storage_root()
-                .join(".staging")
-                .join(claim.job.job_id.to_string())
-                .join(claim.lease_token.to_string())
+            std::env::temp_dir().join(format!(
+                "ingester-drain-{}-{}",
+                claim.job.job_id, claim.lease_token
+            ))
         } else {
             strategy.storage_root().join(".staging")
         };

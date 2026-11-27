@@ -102,6 +102,21 @@ fn integrity(bytes: &[u8]) -> ArchiveIntegrity {
 }
 
 #[tokio::test]
+async fn preflight_accepts_worker_temp_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join("staging");
+    let (target, replay) = setup(vec![reply("HEAD", 200, b"")], &staging);
+
+    target
+        .preflight(0, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert!(staging.is_dir());
+    assert!(replay.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn upload_is_conditional_and_materialization_checks_remote_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = b"verified archive";

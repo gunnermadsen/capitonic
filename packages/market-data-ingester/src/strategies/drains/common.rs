@@ -59,6 +59,10 @@ pub async fn preflight_lake_root(
             ));
         }
     }
+    check_free_space(root, source_bytes)
+}
+
+pub(super) fn check_free_space(root: &Path, source_bytes: i64) -> Result<(), DrainExecutionError> {
     let statistics = rustix::fs::statvfs(root).map_err(|error| {
         invalid(
             "drain_lake_space_unavailable",

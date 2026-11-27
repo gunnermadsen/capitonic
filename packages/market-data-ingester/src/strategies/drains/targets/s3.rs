@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::super::common::{invalid, io_error, preflight_lake_root};
+use super::super::common::{check_free_space, invalid, io_error};
 use crate::domain::{
     ArchiveIntegrity, DrainExecutionError, DrainTargetAdapter, S3DrainDestination,
 };
@@ -277,7 +277,8 @@ impl DrainTargetAdapter for S3DrainTarget {
         source_bytes: i64,
         shutdown: &CancellationToken,
     ) -> Result<(), DrainExecutionError> {
-        preflight_lake_root(&self.staging, source_bytes.saturating_mul(2)).await?;
+        fs::create_dir_all(&self.staging).await.map_err(io_error)?;
+        check_free_space(&self.staging, source_bytes.saturating_mul(2))?;
         request(
             self.client
                 .head_bucket()
