@@ -42,4 +42,4 @@ drainS3:
   prefix: ""
 drainS3Credentials:
   # Empty uses the AWS SDK credential chain, including workload roles.
-  secretName: ""
+  secretName: ingester-drain-s3-auth

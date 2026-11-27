@@ -1,4 +1,6 @@
 environment: production
+drainS3Credentials:
+  secretName: ""
 drainS3:
   bucket: ""
   prefix: verified-drains

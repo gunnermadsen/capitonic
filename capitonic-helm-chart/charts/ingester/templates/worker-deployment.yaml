@@ -55,8 +55,8 @@ spec:
             - {name: POSTGRES_DB, value: polymarket_ingester_worker_tx}
             - {name: POSTGRES_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-credentials, key: CAPITONIC_INGESTER_WORKER_POSTGRES_PASSWORD}}}
 {{- if .Values.drainS3Credentials.secretName }}
-            - {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: {{ .Values.drainS3Credentials.secretName | quote }}, key: AWS_ACCESS_KEY_ID}}}
-            - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: {{ .Values.drainS3Credentials.secretName | quote }}, key: AWS_SECRET_ACCESS_KEY}}}
+            - {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: {{ .Values.drainS3Credentials.secretName | quote }}, key: AWS_ACCESS_KEY_ID, optional: true}}}
+            - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: {{ .Values.drainS3Credentials.secretName | quote }}, key: AWS_SECRET_ACCESS_KEY, optional: true}}}
             - {name: AWS_SESSION_TOKEN, valueFrom: {secretKeyRef: {name: {{ .Values.drainS3Credentials.secretName | quote }}, key: AWS_SESSION_TOKEN, optional: true}}}
 {{- end }}
             - {name: INGESTER_MODE, value: worker}
