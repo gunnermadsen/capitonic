@@ -42,8 +42,9 @@ externalSecrets:
     - name: ingester-drain-s3-auth
       consumers: [ingester-worker]
       properties:
-        AWS_ACCESS_KEY_ID: INGESTER_DRAIN_S3_AWS_ACCESS_KEY_ID
-        AWS_SECRET_ACCESS_KEY: INGESTER_DRAIN_S3_AWS_SECRET_ACCESS_KEY
-      version: ""
-      refreshAfter: ""
-credentialRevisions: {}
+        AWS_ACCESS_KEY_ID: AWS_ACCESS_KEY_ID
+        AWS_SECRET_ACCESS_KEY: AWS_SECRET_ACCESS_KEY
+      version: "0e97171e-9dfd-42b8-84c0-3173e4e64262"
+      refreshAfter: "2026-11-27T23:49:28Z"
+credentialRevisions:
+  ingester-worker: 84579f06-84db-44dd-a898-78d5838ae495
