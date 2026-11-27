@@ -414,7 +414,7 @@ async fn persist(
             ));
         }
     }
-    sqlx::query(
+    let artifact_write = sqlx::query(
         r#"
         INSERT INTO ingester.backfill_artifacts (
           job_id,strategy_key,logical_key,provider,source_uri,checksum,record_count,
@@ -426,6 +426,7 @@ async fn persist(
           minimum_source_timestamp=EXCLUDED.minimum_source_timestamp,
           maximum_source_timestamp=EXCLUDED.maximum_source_timestamp,
           metadata=EXCLUDED.metadata,completed_at=EXCLUDED.completed_at,status='completed'
+        WHERE backfill_artifacts.status <> 'completed'
         "#,
     )
     .bind(context.job_id)
@@ -443,6 +444,29 @@ async fn persist(
     .await
     .map_err(backfill_support::database_error)?;
     backfill_support::require_lease(&mut tx, context).await?;
+    if artifact_write.rows_affected() == 0 {
+        let matches = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM ingester.backfill_artifacts
+             WHERE strategy_key=$1 AND logical_key=$2 AND status='completed'
+               AND checksum=$3 AND record_count=$4)",
+        )
+        .bind(STRATEGY_KEY)
+        .bind(context.job_id.to_string())
+        .bind(&content_sha256)
+        .bind(record_count)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backfill_support::database_error)?;
+        tx.rollback()
+            .await
+            .map_err(backfill_support::database_error)?;
+        if !matches {
+            return Err(backfill_support::integrity(
+                "completed aggregate-trade artifact differs from the retried shard",
+            ));
+        }
+        return Ok(record_count);
+    }
     tx.commit()
         .await
         .map_err(backfill_support::database_error)?;
