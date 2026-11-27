@@ -1,9 +1,9 @@
-image: capitonic/ingester:v1.3.5-local.6
+image: capitonic/ingester:v1.3.5-local.7
 environment: development
 imagePullPolicy: Never
 imagePullSecrets: []
-imageDigest: sha256:e9ed5cd96cf070e4d5fee229be3a390dde9b169a5543dff811999a2760a8c437
-gitRevision: 2f86bf8e39dbe5ca2fb3b33da5cc0ea6be2130cf
+imageDigest: sha256:1b827ff6a7fdf9e56a539e7808d13ae7af796447c29e06e8482f53628e56be66
+gitRevision: 9d5a703d3a8ad0c3d72d031d4c5dbe239e04e0b0
 deploymentId: capitonic-k3s-dev
 master:
   replicaCount: 1
