@@ -370,6 +370,59 @@ async fn persist(
     .fetch_one(&mut *tx)
     .await
     .map_err(backfill_support::database_error)?;
+    let artifact_write = sqlx::query(
+        r#"
+        INSERT INTO ingester.backfill_artifacts (
+          job_id,strategy_key,logical_key,provider,source_uri,checksum,record_count,
+          minimum_source_timestamp,maximum_source_timestamp,durable_target,status,
+          metadata,completed_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'completed',$11,now())
+        ON CONFLICT (strategy_key,logical_key) DO UPDATE SET
+          checksum=EXCLUDED.checksum,record_count=EXCLUDED.record_count,
+          minimum_source_timestamp=EXCLUDED.minimum_source_timestamp,
+          maximum_source_timestamp=EXCLUDED.maximum_source_timestamp,
+          metadata=EXCLUDED.metadata,completed_at=EXCLUDED.completed_at,status='completed'
+        WHERE backfill_artifacts.status <> 'completed'
+        "#,
+    )
+    .bind(context.job_id)
+    .bind(STRATEGY_KEY)
+    .bind(context.job_id.to_string())
+    .bind(SOURCE)
+    .bind(REST_URL)
+    .bind(&content_sha256)
+    .bind(record_count)
+    .bind(minimum_source_timestamp)
+    .bind(maximum_source_timestamp)
+    .bind("market_data.binance_spot_btcusdt_aggregate_trades")
+    .bind(json!({"capture_artifact_id": capture_artifact_id}))
+    .execute(&mut *tx)
+    .await
+    .map_err(backfill_support::database_error)?;
+    if artifact_write.rows_affected() == 0 {
+        backfill_support::require_lease(&mut tx, context).await?;
+        let matches = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM ingester.backfill_artifacts
+             WHERE strategy_key=$1 AND logical_key=$2 AND status='completed'
+               AND checksum=$3 AND record_count=$4)",
+        )
+        .bind(STRATEGY_KEY)
+        .bind(context.job_id.to_string())
+        .bind(&content_sha256)
+        .bind(record_count)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backfill_support::database_error)?;
+        tx.rollback()
+            .await
+            .map_err(backfill_support::database_error)?;
+        if !matches {
+            return Err(backfill_support::integrity(
+                "completed aggregate-trade artifact differs from the retried shard",
+            ));
+        }
+        return Ok(record_count);
+    }
     for chunk in trades.chunks(1_000) {
         let writes = chunk
             .iter()
@@ -414,34 +467,6 @@ async fn persist(
             ));
         }
     }
-    sqlx::query(
-        r#"
-        INSERT INTO ingester.backfill_artifacts (
-          job_id,strategy_key,logical_key,provider,source_uri,checksum,record_count,
-          minimum_source_timestamp,maximum_source_timestamp,durable_target,status,
-          metadata,completed_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'completed',$11,now())
-        ON CONFLICT (strategy_key,logical_key) DO UPDATE SET
-          checksum=EXCLUDED.checksum,record_count=EXCLUDED.record_count,
-          minimum_source_timestamp=EXCLUDED.minimum_source_timestamp,
-          maximum_source_timestamp=EXCLUDED.maximum_source_timestamp,
-          metadata=EXCLUDED.metadata,completed_at=EXCLUDED.completed_at,status='completed'
-        "#,
-    )
-    .bind(context.job_id)
-    .bind(STRATEGY_KEY)
-    .bind(context.job_id.to_string())
-    .bind(SOURCE)
-    .bind(REST_URL)
-    .bind(&content_sha256)
-    .bind(record_count)
-    .bind(minimum_source_timestamp)
-    .bind(maximum_source_timestamp)
-    .bind("market_data.binance_spot_btcusdt_aggregate_trades")
-    .bind(json!({"capture_artifact_id": capture_artifact_id}))
-    .execute(&mut *tx)
-    .await
-    .map_err(backfill_support::database_error)?;
     backfill_support::require_lease(&mut tx, context).await?;
     tx.commit()
         .await

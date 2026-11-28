@@ -1,9 +1,9 @@
-image: capitonic/ingester:v1.3.4-local.0
+image: capitonic/ingester:v1.3.5-local.8
 environment: development
 imagePullPolicy: Never
 imagePullSecrets: []
-imageDigest: sha256:6ec26b5417e2a1cff3f595ccae3cade64fcb0e84397b42e11d9687e1deb7ad9a
-gitRevision: b65e2391da4e71816b20be1f6afb024fd7b9332b
+imageDigest: sha256:14b26283d25bf52a1c6593572a440c7e6f36dfd94e29c89726fc6988da571f7e
+gitRevision: 1cd1631a50962a105f93c1a3a9892b40cef83974
 deploymentId: capitonic-k3s-dev
 master:
   replicaCount: 1
@@ -35,3 +35,11 @@ apiIngress:
 externalSecrets:
   enabled: false
 credentialRevisions: {}
+# S3 destination; provision the bucket before submitting S3 drain jobs.
+drainS3:
+  region: us-west-2
+  bucket: capitonic-dev
+  prefix: ""
+drainS3Credentials:
+  # Empty uses the AWS SDK credential chain, including workload roles.
+  secretName: ingester-drain-s3-auth

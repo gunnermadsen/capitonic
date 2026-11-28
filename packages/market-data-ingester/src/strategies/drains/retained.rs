@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration as StdDuration};
+use std::{sync::Arc, time::Duration as StdDuration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -10,8 +10,8 @@ use crate::domain::{
 };
 
 use super::common::{
-    archived_publications, db_error, existing_publication, invalid, preflight_lake_root,
-    reset_publication, verify_existing, verify_source_parity, Chunk, Publication,
+    archived_publications, db_error, existing_publication, invalid, reset_publication,
+    verify_existing, verify_source_parity, Chunk, Publication,
 };
 
 pub struct RetainedDrainSpec {
@@ -33,7 +33,6 @@ const CHUNK_REMOVAL_PACING: StdDuration = StdDuration::from_millis(100);
 #[async_trait]
 pub trait RetainedDrainAdapter: Send + Sync {
     fn spec(&self) -> &RetainedDrainSpec;
-    fn root(&self) -> &Path;
     async fn required_source_timestamp(
         &self,
         _context: &DrainContext,
@@ -77,6 +76,7 @@ pub fn validate(
     adapter: &dyn RetainedDrainAdapter,
     request: &DrainRequest,
 ) -> Result<(), DrainExecutionError> {
+    request.validate_target()?;
     let spec = adapter.spec();
     if request.strategy_key != spec.key {
         return Err(invalid(
@@ -134,7 +134,7 @@ pub async fn execute(
     .map_err(db_error)?;
     let copyable: Vec<_> = chunks
         .iter()
-        .filter(|chunk| chunk.range_end <= snapshot_at)
+        .filter(|chunk| copyable_chunk(chunk, snapshot_at, request.start, request.cutoff))
         .cloned()
         .collect();
     let required_source_timestamp = if request.mode.removes_source_data() {
@@ -181,7 +181,7 @@ pub async fn execute(
                 "eligible_chunks": eligible,
                 "eligible_chunk_ranges": eligible_chunks,
                 "mode": request.mode,
-                "open_chunks": chunks.len() - copyable.len(),
+                "open_chunks": chunks.iter().filter(|chunk| chunk.range_end > snapshot_at).count(),
                 "relation": spec.relation,
                 "retained_chunks": chunks.len() - removable,
                 "retention_days": spec.retention_days,
@@ -196,16 +196,18 @@ pub async fn execute(
         request.cutoff,
         required_source_timestamp,
     );
-    preflight_lake_root(
-        adapter.root(),
-        work_chunks
-            .iter()
-            .map(|chunk| chunk.size_bytes)
-            .max()
-            .unwrap_or(0),
-    )
-    .await?;
-    fs::create_dir_all(adapter.root().join(".staging"))
+    context
+        .target
+        .preflight(
+            work_chunks
+                .iter()
+                .map(|chunk| chunk.size_bytes)
+                .max()
+                .unwrap_or(0),
+            &context.shutdown,
+        )
+        .await?;
+    fs::create_dir_all(&context.staging_directory)
         .await
         .map_err(super::common::io_error)?;
     let mut outcome = DrainOutcome {
@@ -227,23 +229,30 @@ pub async fn execute(
                 true,
             ));
         }
+        let mut verified_path = None;
         let publication = match existing_publication(&context, spec.key, &chunk).await? {
             Some(publication) => {
                 let source_count = adapter.source_count(&context, &chunk).await?;
-                let verified = verify_existing(adapter.root(), &publication).await;
+                let verified = verify_existing(&context, &publication).await;
                 if should_republish(source_count, publication.row_count, verified.is_ok()) {
-                    preflight_lake_root(adapter.root(), chunk.size_bytes).await?;
+                    context
+                        .target
+                        .preflight(chunk.size_bytes, &context.shutdown)
+                        .await?;
                     reset_publication(&context, &publication).await?;
                     objects_created += 1;
                     adapter.export_chunk(&context, &chunk).await?
                 } else {
-                    verified?;
+                    verified_path = Some(verified?);
                     verified_existing_objects += 1;
                     publication
                 }
             }
             None => {
-                preflight_lake_root(adapter.root(), chunk.size_bytes).await?;
+                context
+                    .target
+                    .preflight(chunk.size_bytes, &context.shutdown)
+                    .await?;
                 objects_created += 1;
                 adapter.export_chunk(&context, &chunk).await?
             }
@@ -270,12 +279,16 @@ pub async fn execute(
         outcome.objects_published += 1;
         outcome.bytes_written += publication.byte_size;
         if request.mode.removes_source_data() && chunk.range_end <= request.cutoff {
+            let verified_file = match verified_path {
+                Some(path) => path,
+                None => verify_existing(&context, &publication).await?,
+            };
             verify_source_parity(
                 &context,
                 spec.relation,
                 spec.time_column,
                 &chunk,
-                adapter.root(),
+                &verified_file,
                 &publication,
             )
             .await?;
@@ -286,6 +299,7 @@ pub async fn execute(
                 _ = tokio::time::sleep(CHUNK_REMOVAL_PACING) => {}
             }
         }
+        super::common::release_materialized(&context).await?;
     }
     outcome.summary = json!({
         "cutoff": request.cutoff,
@@ -302,7 +316,29 @@ pub async fn execute(
         "ssd_complete_through": chunks.iter().filter(|chunk| chunk.range_end <= snapshot_at).map(|chunk| chunk.range_end).max().or_else(|| archived.iter().map(|item| item.source_end).max()),
         "verified_existing_objects": verified_existing_objects,
     });
+    if context.target_id != "ssd" {
+        if let Some(summary) = outcome.summary.as_object_mut() {
+            for (old, new) in [
+                ("ssd_complete_from", "archive_complete_from"),
+                ("ssd_complete_through", "archive_complete_through"),
+            ] {
+                if let Some(value) = summary.remove(old) {
+                    summary.insert(new.into(), value);
+                }
+            }
+        }
+    }
     Ok(outcome)
+}
+
+fn copyable_chunk(
+    chunk: &Chunk,
+    snapshot_at: DateTime<Utc>,
+    start: Option<DateTime<Utc>>,
+    cutoff: DateTime<Utc>,
+) -> bool {
+    chunk.range_end <= snapshot_at
+        && start.is_none_or(|start| chunk.range_start >= start && chunk.range_end <= cutoff)
 }
 
 fn should_republish(source_count: Option<i64>, published_count: i64, file_valid: bool) -> bool {
@@ -455,6 +491,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
+        let start = chunks[1].range_start;
+        let end = chunks[1].range_end;
+        let selected: Vec<_> = chunks
+            .iter()
+            .filter(|c| super::copyable_chunk(c, end, Some(start), end))
+            .collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].chunk_name, "chunk_1");
+        assert!(!super::copyable_chunk(
+            &chunks[1],
+            end,
+            Some(start + Duration::seconds(1)),
+            end
+        ));
+        assert!(!super::copyable_chunk(
+            &chunks[1],
+            end,
+            Some(start),
+            end - Duration::seconds(1)
+        ));
+        assert!(!super::copyable_chunk(&chunks[1], start, Some(start), end));
         let drain = chunks_to_process(chunks.clone(), DrainMode::Drain, cutoff, None);
         assert_eq!(drain.len(), 1);
         assert_eq!(drain[0].range_end, cutoff);

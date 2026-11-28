@@ -89,7 +89,9 @@ impl DrainWorkerRuntime {
             return;
         }
         let request = DrainRequest {
+            target: claim.job.target.clone(),
             strategy_key: claim.job.strategy_key.clone(),
+            start: claim.job.start,
             cutoff: claim.job.cutoff,
             dry_run: claim.job.dry_run,
             mode: match claim.job.mode.as_str() {
@@ -114,25 +116,92 @@ impl DrainWorkerRuntime {
                 required_deployment: claim.job.required_deployment.clone(),
             },
         };
+        let storage_check = request.validate_target().and_then(|()| {
+            let s3 = claim.job.s3_destination.as_ref();
+            if (request.target == "s3") != s3.is_some() {
+                return Err(DrainExecutionError::new(
+                    "drain_destination_invalid",
+                    "persisted target and S3 destination disagree",
+                    false,
+                ));
+            }
+            if let Some(destination) = s3 {
+                destination.validate()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = storage_check {
+            error!(job_id=%claim.job.job_id,strategy_key=%claim.job.strategy_key,storage_target=%claim.job.target,error_code=error.code,error=%error.message,"drain job destination rejected");
+            let _ = self
+                .repository
+                .fail(
+                    claim.job.job_id,
+                    claim.lease_token,
+                    error.code,
+                    &error.message,
+                    false,
+                )
+                .await;
+            return;
+        }
         let execution_shutdown = shutdown.child_token();
         let active_read_pid = Arc::new(AtomicI32::new(0));
         let heartbeat_shutdown = execution_shutdown.clone();
         let heartbeat = self.heartbeat_loop(&claim, heartbeat_shutdown);
         tokio::pin!(heartbeat);
-        let execution = strategy.execute_drain(
-            DrainContext {
-                pool: self.pool.clone(),
-                job_id: claim.job.job_id,
-                lease_token: claim.lease_token,
-                worker_id: Arc::from(self.worker_id.clone()),
-                shutdown: execution_shutdown.clone(),
-                active_read_pid: active_read_pid.clone(),
-            },
-            request,
-        );
+        let remote = claim
+            .job
+            .s3_destination
+            .as_ref()
+            .map(|destination| destination.0.clone());
+        let staging_directory = if remote.is_some() {
+            std::env::temp_dir().join(format!(
+                "ingester-drain-{}-{}",
+                claim.job.job_id, claim.lease_token
+            ))
+        } else {
+            strategy.storage_root().join(".staging")
+        };
+        let cleanup_directory = remote.as_ref().map(|_| staging_directory.clone());
+        let execution = async {
+            let target: Arc<dyn crate::domain::DrainTargetAdapter> = match remote {
+                Some(destination) => Arc::new(
+                    crate::strategies::drains::targets::S3DrainTarget::new(
+                        destination,
+                        staging_directory.clone(),
+                        &execution_shutdown,
+                    )
+                    .await?,
+                ),
+                None => Arc::new(
+                    crate::strategies::drains::targets::FilesystemDrainTarget::new(
+                        strategy.storage_root().to_owned(),
+                    ),
+                ),
+            };
+            strategy
+                .execute_drain(
+                    DrainContext {
+                        target,
+                        target_id: request.target.clone(),
+                        staging_directory,
+                        pool: self.pool.clone(),
+                        job_id: claim.job.job_id,
+                        lease_token: claim.lease_token,
+                        worker_id: Arc::from(self.worker_id.clone()),
+                        shutdown: execution_shutdown.clone(),
+                        active_read_pid: active_read_pid.clone(),
+                    },
+                    request,
+                )
+                .await
+        };
         tokio::pin!(execution);
         let result = tokio::select! {result=&mut execution=>result,result=&mut heartbeat=>{execution_shutdown.cancel();self.cancel_active_read(claim.job.job_id,&active_read_pid).await;Err(DrainExecutionError::new("drain_lease_lost",result.err().map(|e|e.to_string()).unwrap_or_else(||"drain heartbeat ended".into()),true))},_=shutdown.cancelled()=>{execution_shutdown.cancel();self.cancel_active_read(claim.job.job_id,&active_read_pid).await;Err(DrainExecutionError::new("drain_worker_shutdown","worker shutdown interrupted drain",true))}};
         execution_shutdown.cancel();
+        if let Some(directory) = cleanup_directory {
+            let _ = tokio::fs::remove_dir_all(directory).await;
+        }
         match result {
             Ok(outcome) => {
                 if !self
@@ -145,7 +214,7 @@ impl DrainWorkerRuntime {
                 }
             }
             Err(error) => {
-                error!(job_id=%claim.job.job_id,strategy_key=%claim.job.strategy_key,error_code=error.code,error=%error.message,"drain job stopped after error");
+                error!(job_id=%claim.job.job_id,strategy_key=%claim.job.strategy_key,storage_target=%claim.job.target,error_code=error.code,error=%error.message,"drain job stopped after error");
                 if let Err(report) = self
                     .repository
                     .fail(

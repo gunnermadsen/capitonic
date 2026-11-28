@@ -267,6 +267,9 @@ async fn submit_drain(
     State(state): State<ApiState>,
     Json(request): Json<DrainRequest>,
 ) -> Result<(StatusCode, Json<DrainJobRecord>), ApiError> {
+    request
+        .validate_target()
+        .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message))?;
     let strategy = state.registry.drain(&request.strategy_key).ok_or_else(|| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -277,9 +280,17 @@ async fn submit_drain(
     strategy
         .validate_request(&request)
         .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message))?;
+    let storage = crate::domain::resolve_drain_storage(&request).map_err(|e| {
+        tracing::warn!(strategy_key=%request.strategy_key,storage_target=%request.target,error_code=e.code,error=%e.message,"drain destination unavailable at admission");
+        ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message)
+    })?;
     let job = state
         .drains
-        .submit(&request, strategy.descriptor().contract_version)
+        .submit(
+            &request,
+            strategy.descriptor().contract_version,
+            storage.as_ref(),
+        )
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| {
@@ -1266,6 +1277,47 @@ mod tests {
                 );
             } else {
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_drain_targets_are_rejected_before_database_access() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@localhost/unused")
+            .unwrap();
+        let (_, readiness) = ControlReadiness::channel(false);
+        let api = ControlApi::new(
+            ProfileRepository::new(pool),
+            crate::strategies::registry().unwrap(),
+            "01234567890123456789012345678901".into(),
+            readiness,
+        )
+        .unwrap();
+        for target in ["s3-development", "s3-production", "unknown"] {
+            for mode in ["drain", "reconcile"] {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri("/drains")
+                    .header(AUTHORIZATION, "Bearer 01234567890123456789012345678901")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "strategy_key": "binance_spot_btcusdt_one_second_ohlcv",
+                            "cutoff": "2026-01-01T00:00:00Z", "dry_run": false,
+                            "mode": mode, "target": target
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                let response = api.router().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert!(std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("drain_target_unavailable"));
             }
         }
     }

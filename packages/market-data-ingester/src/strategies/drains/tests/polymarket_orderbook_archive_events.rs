@@ -12,6 +12,8 @@ fn archive_events_use_the_existing_chunk_drain_contract() {
     assert!(adapter.root.is_absolute());
     assert_eq!(adapter.root.file_name().unwrap(), "archive-events");
     let request = DrainRequest {
+        start: None,
+        target: "ssd".into(),
         strategy_key: SPEC.key.into(),
         cutoff: Utc::now(),
         dry_run: true,

@@ -55,6 +55,10 @@ impl BinanceAggregateTradesDrain {
 
 #[async_trait]
 impl DrainWorkerStrategy for BinanceAggregateTradesDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }
@@ -78,10 +82,6 @@ impl RetainedDrainAdapter for BinanceAggregateTradesDrain {
         &SPEC
     }
 
-    fn root(&self) -> &std::path::Path {
-        &self.root
-    }
-
     async fn source_count(
         &self,
         context: &DrainContext,
@@ -103,18 +103,17 @@ impl RetainedDrainAdapter for BinanceAggregateTradesDrain {
         context: &DrainContext,
         chunk: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
-        export_chunk(context, &self.root, chunk).await
+        export_chunk(context, chunk).await
     }
 }
 
 async fn export_chunk(
     context: &DrainContext,
-    root: &std::path::Path,
     chunk: &Chunk,
 ) -> Result<Publication, DrainExecutionError> {
     let object_id = create_object(context, KEY, RELATION, chunk).await?;
-    let staging = root
-        .join(".staging")
+    let staging = context
+        .staging_directory
         .join(format!("{object_id}.parquet.tmp"));
     let _ = fs::remove_file(&staging).await;
     let (sender, writer) = start_writer(staging.clone(), binance_schema::schema());
@@ -154,7 +153,7 @@ async fn export_chunk(
         chunk.range_start.format("%d")
     );
     let relative = format!("{partition}/{object_id}.parquet");
-    let (sha256, byte_size) = publish_file(&staging, root, &relative, count).await?;
+    let (sha256, byte_size) = publish_file(context, &staging, &relative, count).await?;
     sqlx::query_as::<_, Publication>("UPDATE ingester.drain_objects SET row_count=$2,minimum_aggregate_trade_id=$3,maximum_aggregate_trade_id=$4,relative_path=$5,sha256=$6,byte_size=$7,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status")
         .bind(object_id).bind(count).bind(minimum_id).bind(maximum_id).bind(relative).bind(sha256).bind(byte_size).fetch_one(&context.pool).await.map_err(db_error)
 }

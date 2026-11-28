@@ -15,10 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use sqlx::{postgres::PgRow, Row};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 use tokio::fs;
 use uuid::Uuid;
 const SPEC: RetainedDrainSpec = RetainedDrainSpec {
@@ -103,9 +100,6 @@ impl RetainedDrainAdapter for PolygonChainlinkOracleRoundsDrain {
     fn spec(&self) -> &RetainedDrainSpec {
         &SPEC
     }
-    fn root(&self) -> &Path {
-        &self.root
-    }
     async fn required_source_timestamp(
         &self,
         context: &DrainContext,
@@ -124,7 +118,7 @@ impl RetainedDrainAdapter for PolygonChainlinkOracleRoundsDrain {
         ch: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let id = create_object(c, SPEC.key, SPEC.relation, ch).await?;
-        let staging = self.root.join(".staging").join(format!("{id}.parquet.tmp"));
+        let staging = c.staging_directory.join(format!("{id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, writer) = start_writer(staging.clone(), schema());
         let mut stream=sqlx::query("SELECT source,chain_id::text,feed_proxy_address,aggregator_address,phase_id::text,aggregator_round_id::text,source_timestamp::text,block_timestamp::text,answer_raw::text,price::text,decimals::text,block_number::text,block_hash,transaction_hash,log_index::text,provider_available_at::text,received_at::text,source_payload::text,payload_sha256::text,strategy_key,capture_artifact_id::text,ingested_at::text FROM market_data.polygon_chainlink_btcusd_oracle_rounds WHERE source_timestamp >= $1 AND source_timestamp < $2 ORDER BY source_timestamp,phase_id,aggregator_round_id,block_number,log_index").bind(ch.range_start).bind(ch.range_end).fetch(&c.pool);
@@ -148,12 +142,11 @@ impl RetainedDrainAdapter for PolygonChainlinkOracleRoundsDrain {
                 .map_err(|_| io_error("Parquet writer stopped"))?;
         }
         finish_writer(sender, writer).await?;
-        publish(c, &self.root, ch, id, staging, count).await
+        publish(c, ch, id, staging, count).await
     }
 }
 async fn publish(
     c: &DrainContext,
-    root: &Path,
     ch: &Chunk,
     id: Uuid,
     staging: PathBuf,
@@ -165,11 +158,15 @@ async fn publish(
         ch.range_start.format("%m"),
         ch.range_start.format("%d")
     );
-    let (sha, size) = publish_file(&staging, root, &rel, count).await?;
+    let (sha, size) = publish_file(c, &staging, &rel, count).await?;
     sqlx::query_as("UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,byte_size=$5,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status").bind(id).bind(count).bind(rel).bind(sha).bind(size).fetch_one(&c.pool).await.map_err(db_error)
 }
 #[async_trait]
 impl DrainWorkerStrategy for PolygonChainlinkOracleRoundsDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }

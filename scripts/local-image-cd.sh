@@ -5,19 +5,28 @@ usage() {
   cat <<'EOF'
 Usage: scripts/local-image-cd.sh pin <ingester|polymarket-bot|db-migrate> <vMAJOR.MINOR.PATCH-local.N>
        scripts/local-image-cd.sh prepare-ingester
-       scripts/local-image-cd.sh deploy <ingester|polymarket-bot>
+       scripts/local-image-cd.sh deploy ingester [--skip-runtime-health]
+       scripts/local-image-cd.sh deploy polymarket-bot
 
 pin edits the local Helm image values without changing chart appVersion. Commit and review before deploy.
 prepare-ingester applies only the worker rolling-update strategy with the old image.
 deploy applies the exact committed, prebuilt image pinned in the chart.
+--skip-runtime-health skips realtime profiles, feed advancement, bot routes and trading heartbeats for a local ingester deploy.
 EOF
 }
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then usage; exit 0; fi
+skip_runtime_health=false
 case "${1:-}" in
   pin) [[ $# == 3 ]] || { usage >&2; exit 64; }; component="$2"; version="$3" ;;
   prepare-ingester) [[ $# == 1 ]] || { usage >&2; exit 64; }; component=ingester ;;
-  deploy) [[ $# == 2 ]] || { usage >&2; exit 64; }; component="$2" ;;
+  deploy)
+    if [[ $# == 3 && "$2" == ingester && "$3" == --skip-runtime-health ]]; then
+      skip_runtime_health=true
+    elif [[ $# != 2 ]]; then
+      usage >&2; exit 64
+    fi
+    component="$2" ;;
   *) usage >&2; exit 64 ;;
 esac
 case "$component" in
@@ -34,6 +43,13 @@ namespace=capitonic
 for tool in git helm kubectl jq yq nerdctl; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing $tool" >&2; exit 69; }
 done
+
+if [[ "$skip_runtime_health" == true ]]; then
+  [[ "$(kubectl config current-context)" == rancher-desktop ]] || {
+    echo "--skip-runtime-health requires the rancher-desktop context." >&2; exit 64;
+  }
+  echo "Skipping realtime profile health, feed advancement, bot routes and trading heartbeats for this deployment." >&2
+fi
 
 require_clean_commit() {
   [[ -z "$(git status --porcelain --untracked-files=all)" ]] || {
@@ -166,10 +182,10 @@ save_rollback_snapshot() {
   helm -n "$namespace" get manifest "$component" > "$snapshot/helm-manifest.yaml"
   helm -n "$namespace" get values "$component" -a -o yaml > "$snapshot/helm-values.yaml"
   ingester_snapshot "$snapshot/pre"
-  # A pre-existing failed profile may be the reason this development image is being deployed.
-  # Preserve it as rollout evidence; post-deployment recovery remains mandatory below.
   check_ingester_capacity "$snapshot/pre"
-  wait_for_process_recovery "$(($(date -u +%s) - 90))"
+  if [[ "$skip_runtime_health" == false ]]; then
+    wait_for_process_recovery "$(($(date -u +%s) - 90))"
+  fi
   if [[ "$component" == ingester ]]; then
     kubectl -n "$namespace" get deployment ingester-master ingester-worker -o json > "$snapshot/ingester-deployments.json"
     rollback_image="$(live_image ingester-master)"
@@ -275,6 +291,7 @@ wait_for_profile_recovery() {
 }
 
 verify_feed_advancement() {
+  [[ "$skip_runtime_health" == false ]] || return 0
   jq -e -s '
     (.[0] | map({key: .strategy_key, value: .}) | from_entries) as $prior |
     all(.[1][] | select(.desired_state == "running" and
@@ -286,13 +303,20 @@ verify_feed_advancement() {
 }
 
 verify_runtime_recovery() {
-  verify_bot_routes || return 1
-  ingester_snapshot "$snapshot/post" || return 1
-  cmp -s "$snapshot/pre/enabled-processes.txt" "$snapshot/post/enabled-processes.txt" || return 1
-  cmp -s "$snapshot/pre/migrations.txt" "$snapshot/post/migrations.txt" || return 1
-  wait_for_profile_recovery "$snapshot/post" || return 1
-  check_ingester_capacity "$snapshot/post" || return 1
-  wait_for_process_recovery "$rollout_epoch" || return 1
+  local destination="$1" minimum_epoch="$2"
+  if [[ "$skip_runtime_health" == false ]]; then
+    verify_bot_routes || return 1
+  fi
+  ingester_snapshot "$destination" || return 1
+  cmp -s "$snapshot/pre/enabled-processes.txt" "$destination/enabled-processes.txt" || return 1
+  cmp -s "$snapshot/pre/migrations.txt" "$destination/migrations.txt" || return 1
+  if [[ "$skip_runtime_health" == false ]]; then
+    wait_for_profile_recovery "$destination" || return 1
+  fi
+  check_ingester_capacity "$destination" || return 1
+  if [[ "$skip_runtime_health" == false ]]; then
+    wait_for_process_recovery "$minimum_epoch" || return 1
+  fi
 }
 
 verify_bot_recovery() {
@@ -337,13 +361,7 @@ rollback_release() {
   else
     verify_image_pods polymarket-bot "$rollback_image_id" "$rollback_image" || return 1
   fi
-  verify_bot_routes || return 1
-  ingester_snapshot "$snapshot/rollback" || return 1
-  cmp -s "$snapshot/pre/enabled-processes.txt" "$snapshot/rollback/enabled-processes.txt" || return 1
-  cmp -s "$snapshot/pre/migrations.txt" "$snapshot/rollback/migrations.txt" || return 1
-  wait_for_profile_recovery "$snapshot/rollback" || return 1
-  check_ingester_capacity "$snapshot/rollback" || return 1
-  wait_for_process_recovery "$rollback_epoch" || return 1
+  verify_runtime_recovery "$snapshot/rollback" "$rollback_epoch" || return 1
   echo "Restored $component to $rollback_image ($rollback_image_id); chart pin still needs reconciliation." >&2
 }
 
@@ -383,7 +401,7 @@ if [[ "$1" == prepare-ingester ]]; then
   if [[ "$(kubectl -n "$namespace" get deployment ingester-worker -o json | jq -r '.spec.strategy.type')" != RollingUpdate ]] ||
      [[ "$(live_image ingester-master)" != "$(chart_image)" || "$(live_image ingester-worker)" != "$(chart_image)" ]] ||
      ! ready_deployment ingester-master || ! ready_deployment ingester-worker ||
-     ! verify_runtime_recovery; then
+     ! verify_runtime_recovery "$snapshot/post" "$rollout_epoch"; then
     rollback_release "worker strategy verification failed" || exit 71
     exit 70
   fi
@@ -424,7 +442,7 @@ if [[ "$1" == deploy ]]; then
   if [[ "$component" == ingester ]]; then
     if ! verify_image_pods ingester-master "$image_id" "$image" ||
        ! verify_image_pods ingester-worker "$image_id" "$image" ||
-       ! verify_runtime_recovery || ! verify_feed_advancement; then
+       ! verify_runtime_recovery "$snapshot/post" "$rollout_epoch" || ! verify_feed_advancement; then
       rollback_release "ingester image or data-path verification failed" || exit 71
       exit 70
     fi

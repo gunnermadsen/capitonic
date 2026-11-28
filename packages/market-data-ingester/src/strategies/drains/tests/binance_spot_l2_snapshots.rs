@@ -5,6 +5,8 @@ use chrono::{Duration, Utc};
 fn accepts_zero_day_retention_and_rejects_future_cutoff() {
     let adapter = BinanceSpotL2SnapshotsDrain::from_environment().unwrap();
     let request = DrainRequest {
+        start: None,
+        target: "ssd".into(),
         strategy_key: adapter.descriptor().strategy_key.to_string(),
         cutoff: Utc::now() + Duration::hours(1),
         dry_run: true,

@@ -14,10 +14,7 @@ use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use sqlx::{postgres::PgRow, Row};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 use tokio::fs;
 
 pub const COLUMNS: [&str; 50] = [
@@ -129,16 +126,13 @@ impl RetainedDrainAdapter for BinanceL2FeaturesDrain {
     fn spec(&self) -> &RetainedDrainSpec {
         self.spec
     }
-    fn root(&self) -> &Path {
-        &self.root
-    }
     async fn export_chunk(
         &self,
         context: &DrainContext,
         chunk: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let id = create_object(context, self.spec.key, self.spec.relation, chunk).await?;
-        let staging = self.root.join(".staging").join(format!("{id}.parquet.tmp"));
+        let staging = context.staging_directory.join(format!("{id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, writer) = start_writer(staging.clone(), schema());
         let query = format!("SELECT {SELECT_COLUMNS} FROM {}.{} WHERE second_start >= $1 AND second_start < $2 ORDER BY second_start,symbol,artifact_id", self.spec.schema, self.spec.table);
@@ -171,12 +165,16 @@ impl RetainedDrainAdapter for BinanceL2FeaturesDrain {
             chunk.range_start.format("%m"),
             chunk.range_start.format("%d")
         );
-        let (sha, size) = publish_file(&staging, &self.root, &relative, count).await?;
+        let (sha, size) = publish_file(context, &staging, &relative, count).await?;
         sqlx::query_as("UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,byte_size=$5,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status").bind(id).bind(count).bind(relative).bind(sha).bind(size).fetch_one(&context.pool).await.map_err(db_error)
     }
 }
 #[async_trait]
 impl DrainWorkerStrategy for BinanceL2FeaturesDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }

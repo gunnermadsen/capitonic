@@ -24,7 +24,7 @@ use tokio::{fs, io::AsyncReadExt, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::domain::{DrainContext, DrainExecutionError};
+use crate::domain::{ArchiveIntegrity, DrainContext, DrainExecutionError};
 
 #[derive(Debug, Clone, FromRow)]
 pub struct Chunk {
@@ -59,6 +59,10 @@ pub async fn preflight_lake_root(
             ));
         }
     }
+    check_free_space(root, source_bytes)
+}
+
+pub(super) fn check_free_space(root: &Path, source_bytes: i64) -> Result<(), DrainExecutionError> {
     let statistics = rustix::fs::statvfs(root).map_err(|error| {
         invalid(
             "drain_lake_space_unavailable",
@@ -125,13 +129,29 @@ pub async fn archived_publications(
     strategy_key: &str,
 ) -> Result<Vec<ArchivedPublication>, DrainExecutionError> {
     sqlx::query_as(
-        "SELECT source_start,source_end FROM ingester.drain_objects WHERE strategy_key=$1 \
-         AND status IN ('published','removed') ORDER BY source_start,source_end,object_id",
+        "SELECT object.source_start,object.source_end FROM ingester.drain_objects object \
+         JOIN ingester.drain_jobs archived_job ON archived_job.job_id=object.job_id \
+         JOIN ingester.drain_jobs current_job ON current_job.job_id=$3 \
+         WHERE object.strategy_key=$1 \
+         AND COALESCE(archived_job.summary->'drain_storage'->>'target','ssd')=$2 \
+         AND ($2='ssd' \
+              OR archived_job.summary->'drain_storage'=current_job.summary->'drain_storage') \
+         AND object.status IN ('published','removed') \
+         ORDER BY object.source_start,object.source_end,object.object_id",
     )
     .bind(strategy_key)
+    .bind(&context.target_id)
+    .bind(context.job_id)
     .fetch_all(&context.pool)
     .await
     .map_err(db_error)
+}
+
+#[derive(FromRow)]
+struct StoredPublication {
+    #[sqlx(flatten)]
+    publication: Publication,
+    storage_matches: bool,
 }
 
 pub async fn existing_publication(
@@ -139,17 +159,34 @@ pub async fn existing_publication(
     strategy_key: &str,
     chunk: &Chunk,
 ) -> Result<Option<Publication>, DrainExecutionError> {
-    let value = sqlx::query_as::<_, Publication>(
-        "SELECT object_id,row_count,relative_path,sha256::text,byte_size,status \
-         FROM ingester.drain_objects WHERE strategy_key=$1 AND source_chunk_schema=$2 \
-         AND source_chunk_name=$3 AND status IN ('published','removed')",
+    let value = sqlx::query_as::<_, StoredPublication>(
+        "SELECT object.object_id,object.row_count,object.relative_path,object.sha256::text, \
+         object.byte_size,object.status, \
+         (COALESCE(archived_job.summary->'drain_storage'->>'target','ssd')=$5 \
+          AND ($5='ssd' \
+               OR COALESCE(archived_job.summary->'drain_storage'= \
+                  current_job.summary->'drain_storage',false))) AS storage_matches \
+         FROM ingester.drain_objects object \
+         JOIN ingester.drain_jobs archived_job ON archived_job.job_id=object.job_id \
+         JOIN ingester.drain_jobs current_job ON current_job.job_id=$4 \
+         WHERE object.strategy_key=$1 AND object.source_chunk_schema=$2 \
+         AND object.source_chunk_name=$3 AND object.status IN ('published','removed')",
     )
     .bind(strategy_key)
     .bind(&chunk.chunk_schema)
     .bind(&chunk.chunk_name)
+    .bind(context.job_id)
+    .bind(&context.target_id)
     .fetch_optional(&context.pool)
     .await
     .map_err(db_error)?;
+    if value.as_ref().is_some_and(|item| !item.storage_matches) {
+        return Err(invalid(
+            "drain_receipt_storage_mismatch",
+            "existing publication belongs to another storage destination",
+        ));
+    }
+    let value = value.map(|item| item.publication);
     if value.as_ref().is_some_and(|item| item.status == "removed") {
         return Err(invalid(
             "drain_chunk_already_removed",
@@ -282,26 +319,22 @@ pub async fn send_batch(
 }
 
 pub async fn publish_file(
+    context: &DrainContext,
     staging: &Path,
-    root: &Path,
     relative: &str,
     expected_rows: i64,
 ) -> Result<(String, i64), DrainExecutionError> {
     let (sha256, byte_size) = hash_file(staging).await?;
     verify_parquet(staging, expected_rows).await?;
-    let final_path = root.join(relative);
-    let directory = final_path.parent().ok_or_else(|| {
-        invalid(
-            "drain_path_invalid",
-            "published drain object has no parent directory",
-        )
-    })?;
-    fs::create_dir_all(directory).await.map_err(io_error)?;
-    install_verified_file(staging, &final_path, &sha256, byte_size).await?;
-    Ok((sha256, byte_size))
+    let expected = ArchiveIntegrity { sha256, byte_size };
+    context
+        .target
+        .publish(staging, relative, &expected, &context.shutdown)
+        .await?;
+    Ok((expected.sha256, expected.byte_size))
 }
 
-async fn install_verified_file(
+pub(super) async fn install_verified_file(
     staging: &Path,
     final_path: &Path,
     sha256: &str,
@@ -321,12 +354,24 @@ async fn install_verified_file(
 }
 
 pub async fn verify_existing(
-    root: &Path,
+    context: &DrainContext,
     publication: &Publication,
-) -> Result<(), DrainExecutionError> {
-    let path = root.join(&publication.relative_path);
-    verify_hash(&path, &publication.sha256, publication.byte_size).await?;
-    verify_parquet(&path, publication.row_count).await
+) -> Result<PathBuf, DrainExecutionError> {
+    let expected = ArchiveIntegrity {
+        sha256: publication.sha256.clone(),
+        byte_size: publication.byte_size,
+    };
+    let path = context
+        .target
+        .materialize_verified(
+            &publication.relative_path,
+            &expected,
+            &context.staging_directory,
+            &context.shutdown,
+        )
+        .await?;
+    verify_parquet(&path, publication.row_count).await?;
+    Ok(path)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -459,7 +504,7 @@ pub async fn verify_source_parity(
     relation: &str,
     time_column: &str,
     chunk: &Chunk,
-    root: &Path,
+    path: &Path,
     publication: &Publication,
 ) -> Result<(), DrainExecutionError> {
     let column_types: Vec<(String, String)> = sqlx::query_as(
@@ -470,7 +515,7 @@ pub async fn verify_source_parity(
     .fetch_all(&context.pool)
     .await
     .map_err(db_error)?;
-    let path = root.join(&publication.relative_path);
+    let path = path.to_owned();
     let schema = tokio::task::spawn_blocking({
         let path = path.clone();
         move || {
@@ -556,7 +601,7 @@ pub async fn verify_source_parity(
     Ok(())
 }
 
-async fn hash_file(path: &Path) -> Result<(String, i64), DrainExecutionError> {
+pub(super) async fn hash_file(path: &Path) -> Result<(String, i64), DrainExecutionError> {
     let mut file = fs::File::open(path).await.map_err(io_error)?;
     let mut hash = Sha256::new();
     let mut bytes = 0i64;
@@ -572,7 +617,11 @@ async fn hash_file(path: &Path) -> Result<(String, i64), DrainExecutionError> {
     Ok((format!("{:x}", hash.finalize()), bytes))
 }
 
-async fn verify_hash(path: &Path, expected: &str, size: i64) -> Result<(), DrainExecutionError> {
+pub(super) async fn verify_hash(
+    path: &Path,
+    expected: &str,
+    size: i64,
+) -> Result<(), DrainExecutionError> {
     let (actual, actual_size) = hash_file(path).await?;
     if actual != expected || actual_size != size {
         return Err(invalid(
@@ -996,4 +1045,16 @@ mod source_parity_tests {
         assert_eq!(actual, expected);
         fs::remove_file(path).await.unwrap();
     }
+}
+
+/// S3 materialization is temporary; permanent SSD archives are never removed here.
+pub async fn release_materialized(context: &DrainContext) -> Result<(), DrainExecutionError> {
+    if context.target_id != "ssd" {
+        match fs::remove_file(context.staging_directory.join("verified.parquet")).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(())
 }

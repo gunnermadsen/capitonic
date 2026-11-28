@@ -522,6 +522,8 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
             .thirty_source_timestamp_ms
             .map(|_| Instant::now());
         let mut sixty_seen_at = checkpoint.sixty_source_timestamp_ms.map(|_| Instant::now());
+        let mut thirty_stale = false;
+        let mut sixty_stale = false;
         let mut reference_seen_at = None;
         let mut reference_recovery_started_at = None;
         let connection_id = Uuid::new_v4();
@@ -536,11 +538,20 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
                     let now = Instant::now();
                     let initial = Duration::from_millis(self.config.initial_stream_timeout_ms);
                     let stale = Duration::from_millis(self.config.stream_stale_timeout_ms);
-                    if thirty_seen_at.map_or(now.duration_since(connected_at) > initial, |last| now.duration_since(last) > stale) {
-                        return Err(source("polymarket_rtds_thirty_stale", "30-second TWAP stream did not produce a fresh update"));
-                    }
-                    if sixty_seen_at.map_or(now.duration_since(connected_at) > initial, |last| now.duration_since(last) > stale) {
-                        return Err(source("polymarket_rtds_sixty_stale", "60-second TWAP stream did not produce a fresh update"));
+                    for (seen_at, was_stale, window_seconds, reason) in [
+                        (thirty_seen_at, &mut thirty_stale, 30, "polymarket_rtds_thirty_stale"),
+                        (sixty_seen_at, &mut sixty_stale, 60, "polymarket_rtds_sixty_stale"),
+                    ] {
+                        let is_stale = seen_at.map_or(now.duration_since(connected_at) > initial, |last| now.duration_since(last) > stale);
+                        if is_stale != *was_stale {
+                            *was_stale = is_stale;
+                            if is_stale {
+                                crate::streaming::observe_source_stale_transition(STRATEGY_KEY.as_str(), reason);
+                                warn!(strategy = %STRATEGY_KEY, window_seconds, error_code = reason, "TWAP stream is stale");
+                            } else {
+                                tracing::info!(strategy = %STRATEGY_KEY, window_seconds, "TWAP stream recovered");
+                            }
+                        }
                     }
                     match reference_recovery_action(
                         reference_seen_at.map(|last| now.duration_since(last)),

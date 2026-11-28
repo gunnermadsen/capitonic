@@ -1179,3 +1179,37 @@ groups:
         dashboardUid: market-data-pipeline
         panelId: 32
         isPaused: false
+
+      - uid: mdi_s3_drain_failure
+        title: S3 drain could not complete
+        condition: C
+        data:
+          - refId: A
+            queryType: instant
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: loki
+            model:
+              datasource: {type: loki, uid: loki}
+              editorMode: code
+              expr: >-
+                sum by (drain_strategy, drain_error) (count_over_time({service_name=~"ingester(-master|-worker)?"} | json drain_target="fields.storage_target", drain_strategy="fields.strategy_key", drain_error="fields.error_code" | __error__="" | drain_target="s3" | drain_error!="" [5m]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - *reduce
+          - *threshold
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: 'S3 drain failed for {{ $labels.drain_strategy }}'
+          description: 'Error {{ $labels.drain_error }}. Inspect the drain job and worker logs; restore bucket access or correct the reported destination/integrity failure. Existing bounded retries apply; after retries are exhausted, submit a new job once corrected. Ingestion continues independently. This alert clears after five minutes without another error.'
+        labels:
+          condition: s3_drain_failure
+          service: ingester
+          family: market_data_ingestion
+          environment: $GRAFANA_ALERT_ENVIRONMENT
+          severity: warning
+        dashboardUid: market-data-pipeline
+        isPaused: false

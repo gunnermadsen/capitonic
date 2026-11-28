@@ -8,4 +8,30 @@
 - {name: MARKET_DATA_INGESTER_DB_ACQUIRE_TIMEOUT_SECS, value: "10"}
 - {name: MARKET_DATA_INGESTER_CONTROL_DB_ACQUIRE_TIMEOUT_SECS, value: "3"}
 - {name: INGESTER_ADMIN_TOKEN, valueFrom: {secretKeyRef: {name: ingester-auth, key: admin-token}}}
+- {name: INGESTER_SOURCE_ENVIRONMENT, value: {{ .Values.environment | quote }}}
+- {name: INGESTER_DEPLOYMENT_ID, value: {{ .Values.deploymentId | quote }}}
+- {name: INGESTER_BINANCE_AGG_TRADE_LAKE_ROOT, value: /var/lib/capitonic-data/binance-aggregate-trades}
+- {name: INGESTER_POLYMARKET_ORDERBOOK_LAKE_ROOT, value: /var/lib/capitonic-data/orderbook-drain}
+- {name: INGESTER_BINANCE_ONE_SECOND_OHLCV_LAKE_ROOT, value: /var/lib/capitonic-data/binance-one-second-ohlcv}
+- {name: INGESTER_PMDATA_CHAINLINK_REFERENCE_PRICE_LAKE_ROOT, value: /var/lib/capitonic-data/pmdata-chainlink-reference-prices}
+- {name: INGESTER_CHAINLINK_REFERENCE_PRICE_LAKE_ROOT, value: /var/lib/capitonic-data/chainlink-reference-prices}
+- {name: INGESTER_PMDATA_CHAINLINK_TWAP_LAKE_ROOT, value: /var/lib/capitonic-data/pmdata-chainlink-twap}
+- {name: INGESTER_POLYMARKET_CHAINLINK_TWAP_LAKE_ROOT, value: /var/lib/capitonic-data/polymarket-chainlink-twap}
+- {name: INGESTER_REFERENCE_PRICE_TICKS_LAKE_ROOT, value: /var/lib/capitonic-data/reference-price-ticks}
+- {name: INGESTER_CHAINLINK_ONE_MINUTE_CANDLES_LAKE_ROOT, value: /var/lib/capitonic-data/chainlink-one-minute-candles}
+- {name: INGESTER_BTC_CAPACITY_EXECUTION_SNAPSHOTS_LAKE_ROOT, value: /var/lib/capitonic-data/btc-capacity-execution-snapshots}
+- {name: INGESTER_BTC_FEATURE_SNAPSHOTS_LAKE_ROOT, value: /var/lib/capitonic-data/btc-feature-snapshots}
+- {name: INGESTER_BINANCE_SPOT_L2_SNAPSHOTS_LAKE_ROOT, value: /var/lib/capitonic-data/binance-spot-l2-snapshots}
+- {name: INGESTER_BINANCE_SPOT_L2_FEATURES_LAKE_ROOT, value: /var/lib/capitonic-data/binance-l2/drains/spot-one-second-features}
+- {name: INGESTER_BINANCE_FUTURES_L2_FEATURES_LAKE_ROOT, value: /var/lib/capitonic-data/binance-l2/drains/futures-one-second-features}
+- {name: INGESTER_BINANCE_FUTURES_OPEN_INTEREST_LAKE_ROOT, value: /var/lib/capitonic-data/binance-l2/drains/futures-open-interest}
+- {name: INGESTER_POLYGON_CHAINLINK_ORACLE_ROUNDS_LAKE_ROOT, value: /var/lib/capitonic-data/polygon-chainlink-oracle-rounds}
+- {name: INGESTER_GOES_ABI_FEATURES_LAKE_ROOT, value: /var/lib/capitonic-data/temperature-expectancy/curated/drains/goes-abi-features}
+- {name: INGESTER_HRRR_ENVIRONMENT_FEATURES_LAKE_ROOT, value: /var/lib/capitonic-data/temperature-expectancy/curated/drains/hrrr-environment-features}
+- {name: INGESTER_BTC_STRATEGY_DECISIONS_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/polymarket/btc-strategy-decisions}
+- {name: INGESTER_BTC_INTERVAL_MARKET_PAYLOAD_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/polymarket/btc-interval-market-payload}
+- {name: INGESTER_BTC_MARKET_REFERENCE_EVIDENCE_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/polymarket/btc-market-reference-evidence}
+- {name: INGESTER_BTC_FIVE_MINUTE_CONTRACT_PAYLOAD_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/market-data/btc-five-minute-contract-payload}
+- {name: INGESTER_BTC_FIVE_MINUTE_RESOLUTION_PAYLOAD_LAKE_ROOT, value: /var/lib/capitonic-data/verified-drains/market-data/btc-five-minute-resolution-payload}
+- {name: INGESTER_DRAIN_S3, value: {{ .Values.drainS3 | toJson | quote }}}
 {{- end -}}

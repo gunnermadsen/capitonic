@@ -20,6 +20,7 @@ mod polymarket_orderbook_archive_events;
 mod polymarket_orderbooks;
 mod reference_price_ticks;
 mod retained;
+pub(crate) mod targets;
 mod verified_rows;
 
 pub use binance_aggregate_trades::BinanceAggregateTradesDrain;

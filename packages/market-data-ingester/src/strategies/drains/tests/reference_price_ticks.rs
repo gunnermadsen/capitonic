@@ -6,6 +6,8 @@ use chrono::{Duration, Utc};
 fn preserves_five_day_retention() {
     let adapter = ReferencePriceTicksDrain::from_environment().unwrap();
     let request = DrainRequest {
+        start: None,
+        target: "ssd".into(),
         strategy_key: adapter.descriptor().strategy_key.to_string(),
         cutoff: Utc::now() - Duration::days(4),
         dry_run: true,

@@ -23,9 +23,8 @@ use crate::domain::{
 };
 
 use super::common::{
-    create_object, db_error, existing_publication, finish_writer, invalid, io_error,
-    preflight_lake_root, publish_file, reset_publication, send_batch, start_writer,
-    verify_existing, Chunk, Publication,
+    create_object, db_error, existing_publication, finish_writer, invalid, io_error, publish_file,
+    reset_publication, send_batch, start_writer, verify_existing, Chunk, Publication,
 };
 
 const BATCH_ROWS: usize = 1_000;
@@ -145,6 +144,15 @@ impl VerifiedRowKind {
     fn closed_cutoff(self, cutoff: DateTime<Utc>) -> DateTime<Utc> {
         let seconds = self.window().num_seconds();
         DateTime::from_timestamp(cutoff.timestamp().div_euclid(seconds) * seconds, 0).unwrap()
+    }
+
+    fn first_full_window(self, start: DateTime<Utc>) -> DateTime<Utc> {
+        let floor = self.closed_cutoff(start);
+        if start == floor {
+            floor
+        } else {
+            floor + self.window()
+        }
     }
 
     fn window_name(self, start: DateTime<Utc>) -> String {
@@ -303,7 +311,7 @@ impl VerifiedRowsDrain {
         chunk: &Chunk,
     ) -> Result<Publication, DrainExecutionError> {
         let id = create_object(context, self.kind.key(), self.kind.relation(), chunk).await?;
-        let staging = self.root.join(".staging").join(format!("{id}.parquet.tmp"));
+        let staging = context.staging_directory.join(format!("{id}.parquet.tmp"));
         let _ = fs::remove_file(&staging).await;
         let (sender, mut writer) = start_writer(staging.clone(), self.schema());
         let query = self.row_query();
@@ -375,8 +383,20 @@ impl VerifiedRowsDrain {
             chunk.range_start.format("%m"),
             chunk.range_start.format("%d"),
         );
-        let (sha, size) = publish_file(&staging, &self.root, &relative, count).await?;
-        verify_source_rows(&self.root.join(&relative), self.kind.columns(), &source_sha).await?;
+        let (sha, size) = publish_file(context, &staging, &relative, count).await?;
+        let verified_file = context
+            .target
+            .materialize_verified(
+                &relative,
+                &crate::domain::ArchiveIntegrity {
+                    sha256: sha.clone(),
+                    byte_size: size,
+                },
+                &context.staging_directory,
+                &context.shutdown,
+            )
+            .await?;
+        verify_source_rows(&verified_file, self.kind.columns(), &source_sha).await?;
         sqlx::query_as("UPDATE ingester.drain_objects SET row_count=$2,relative_path=$3,sha256=$4,byte_size=$5,source_rows_sha256=$6,status='published',published_at=clock_timestamp(),updated_at=clock_timestamp() WHERE object_id=$1 AND status='staging' RETURNING object_id,row_count,relative_path,sha256::text,byte_size,status")
             .bind(id).bind(count).bind(relative).bind(sha).bind(size).bind(source_sha)
             .fetch_one(&context.pool).await.map_err(db_error)
@@ -524,11 +544,16 @@ async fn verify_source_rows(
 
 #[async_trait]
 impl DrainWorkerStrategy for VerifiedRowsDrain {
+    fn storage_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn descriptor(&self) -> &DrainDescriptor {
         &self.descriptor
     }
 
     fn validate_request(&self, request: &DrainRequest) -> Result<(), DrainExecutionError> {
+        request.validate_target()?;
         if request.strategy_key != self.kind.key() {
             return Err(invalid(
                 "drain_strategy_mismatch",
@@ -563,9 +588,12 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                 .map_err(db_error)?;
         let cutoff = request.cutoff.min(requested_at);
         let closed = self.kind.closed_cutoff(cutoff);
+        let start = request.start.map_or(DateTime::UNIX_EPOCH, |start| {
+            self.kind.first_full_window(start)
+        });
         let query = self.days_query();
         let mut days: Vec<(DateTime<Utc>, i64)> = sqlx::query_as(&query)
-            .bind(DateTime::<Utc>::from_timestamp(0, 0).unwrap())
+            .bind(start)
             .bind(closed)
             .fetch_all(&context.pool)
             .await
@@ -579,8 +607,8 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                 summary: json!({"eligible_days":days.len(),"days":days.iter().map(|(day,_)|day).collect::<Vec<_>>(),"relation":self.kind.relation(),"cutoff":request.cutoff,"retention_days":self.kind.retention().num_hours() as f64 / 24.0,"retention_hours":self.kind.retention().num_hours(),"mode":request.mode}),
             });
         }
-        preflight_lake_root(&self.root, 0).await?;
-        fs::create_dir_all(self.root.join(".staging"))
+        context.target.preflight(0, &context.shutdown).await?;
+        fs::create_dir_all(&context.staging_directory)
             .await
             .map_err(io_error)?;
         let mut outcome = DrainOutcome {
@@ -619,16 +647,18 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                         .fetch_one(&context.pool).await.map_err(db_error)?;
                         if count != existing.row_count
                             || stored_sha.as_deref() != Some(source_sha.as_str())
-                            || verify_existing(&self.root, &existing).await.is_err()
-                            || verify_source_rows(
-                                &self.root.join(&existing.relative_path),
-                                self.kind.columns(),
-                                &source_sha,
-                            )
+                            || async {
+                                let verified_file = verify_existing(&context, &existing).await?;
+                                verify_source_rows(&verified_file, self.kind.columns(), &source_sha)
+                                    .await
+                            }
                             .await
                             .is_err()
                         {
-                            preflight_lake_root(&self.root, source_size.saturating_mul(2)).await?;
+                            context
+                                .target
+                                .preflight(source_size.saturating_mul(2), &context.shutdown)
+                                .await?;
                             reset_publication(&context, &existing).await?;
                             self.export_day(&context, &chunk).await?
                         } else {
@@ -636,7 +666,10 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                         }
                     }
                     None => {
-                        preflight_lake_root(&self.root, source_size.saturating_mul(2)).await?;
+                        context
+                            .target
+                            .preflight(source_size.saturating_mul(2), &context.shutdown)
+                            .await?;
                         self.export_day(&context, &chunk).await?
                     }
                 };
@@ -646,6 +679,7 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                 if request.mode == DrainMode::Drain {
                     outcome.rows_removed += self.remove_day(&context, &publication).await?;
                 }
+                super::common::release_materialized(&context).await?;
             }
             if !matches!(self.kind, VerifiedRowKind::StrategyDecisions) {
                 break;
@@ -695,6 +729,8 @@ mod tests {
             .days_query()
             .contains("ORDER BY t.decision_at,t.decision_id LIMIT 1"));
         let mut request = DrainRequest {
+            start: None,
+            target: "ssd".into(),
             strategy_key: kind.key().into(),
             cutoff: Utc::now() - Duration::hours(11),
             dry_run: false,
@@ -708,6 +744,12 @@ mod tests {
         request.cutoff = Utc::now() - Duration::hours(12) - Duration::seconds(1);
         drain.validate_request(&request).unwrap();
         let daily = VerifiedRowKind::MarketPayload;
+        let midnight = daily.closed_cutoff(cutoff);
+        assert_eq!(daily.first_full_window(midnight), midnight);
+        assert_eq!(
+            daily.first_full_window(cutoff),
+            midnight + Duration::days(1)
+        );
         assert_eq!(daily.window_name(daily.closed_cutoff(cutoff)), "2026-10-03");
     }
 

@@ -1,15 +1,21 @@
 environment: production
-image: 192200846560.dkr.ecr.eu-west-1.amazonaws.com/capitonic/ingester:v1.3.4-rc.0
+drainS3Credentials:
+  secretName: ingester-drain-s3-auth
+drainS3:
+  bucket: capitonic
+  region: eu-west-1
+  prefix: ""
+image: 192200846560.dkr.ecr.eu-west-1.amazonaws.com/capitonic/ingester:v1.3.5-rc.1
 imagePullPolicy: IfNotPresent
 imagePullSecrets:
   - name: ecr-registry
-imageDigest: sha256:e055f060e5106930f57b4957bfc896748b3f23c71cbe87bb9484887976d80566
-gitRevision: 40320ee3322a14c8e6b72a72171f95f509137917
+imageDigest: sha256:bc54ebc27eca0896c3d70703329b53b69142ab4b6451b77b265a0f7615e55375
+gitRevision: 6befefb418b9afb921856d4d99c6d0a5529216ba
 deploymentId: capitonic-k3s-production
 release:
-  version: v1.3.4-rc.0
-  digest: sha256:e055f060e5106930f57b4957bfc896748b3f23c71cbe87bb9484887976d80566
-  sourceRevision: 40320ee3322a14c8e6b72a72171f95f509137917
+  version: v1.3.5-rc.1
+  digest: sha256:bc54ebc27eca0896c3d70703329b53b69142ab4b6451b77b265a0f7615e55375
+  sourceRevision: 6befefb418b9afb921856d4d99c6d0a5529216ba
 workerScaling:
   enabled: true
   minReplicas: 5
@@ -26,5 +32,19 @@ apiIngress:
   tls:
     enabled: true
     secretName: api-tls
-externalSecrets: {"enabled": true, "entries": [{"consumers": ["ingester-master", "ingester-worker", "polymarket-bot"], "name": "ingester-auth", "properties": {"admin-token": "MARKET_DATA_INGESTER_ADMIN_TOKEN"}, "refreshAfter": "2026-09-30T22:06:41Z", "version": "7023cfad-642b-4a22-95d0-b36d9317489b"}, {"consumers": ["ingester-worker"], "name": "ingester-provider-auth", "properties": {"PMDATA_API_KEY": "PMDATA_API_KEY", "POLYMARKET_CHAINLINK_DATA_STREAMS_API_KEY": "POLYMARKET_CHAINLINK_DATA_STREAMS_API_KEY", "POLYMARKET_CHAINLINK_DATA_STREAMS_API_SECRET": "POLYMARKET_CHAINLINK_DATA_STREAMS_API_SECRET", "POLYMARKET_CHAINLINK_DATA_STREAMS_CANDLESTICK_API_KEY": "POLYMARKET_CHAINLINK_DATA_STREAMS_CANDLESTICK_API_KEY"}, "refreshAfter": "2026-09-30T22:06:41Z", "version": "7023cfad-642b-4a22-95d0-b36d9317489b"}], "region": "eu-west-1", "secretId": "capitonic/polymarket-bot/production"}
-credentialRevisions: {}
+externalSecrets:
+  enabled: true
+  region: eu-west-1
+  secretId: capitonic/polymarket-bot/production
+  entries:
+    - {"consumers": ["ingester-master", "ingester-worker", "polymarket-bot"], "name": "ingester-auth", "properties": {"admin-token": "MARKET_DATA_INGESTER_ADMIN_TOKEN"}, "refreshAfter": "2026-09-30T22:06:41Z", "version": "7023cfad-642b-4a22-95d0-b36d9317489b"}
+    - {"consumers": ["ingester-worker"], "name": "ingester-provider-auth", "properties": {"PMDATA_API_KEY": "PMDATA_API_KEY", "POLYMARKET_CHAINLINK_DATA_STREAMS_API_KEY": "POLYMARKET_CHAINLINK_DATA_STREAMS_API_KEY", "POLYMARKET_CHAINLINK_DATA_STREAMS_API_SECRET": "POLYMARKET_CHAINLINK_DATA_STREAMS_API_SECRET", "POLYMARKET_CHAINLINK_DATA_STREAMS_CANDLESTICK_API_KEY": "POLYMARKET_CHAINLINK_DATA_STREAMS_CANDLESTICK_API_KEY"}, "refreshAfter": "2026-09-30T22:06:41Z", "version": "7023cfad-642b-4a22-95d0-b36d9317489b"}
+    - name: ingester-drain-s3-auth
+      consumers: [ingester-worker]
+      properties:
+        AWS_ACCESS_KEY_ID: AWS_ACCESS_KEY_ID
+        AWS_SECRET_ACCESS_KEY: AWS_SECRET_ACCESS_KEY
+      version: "0e97171e-9dfd-42b8-84c0-3173e4e64262"
+      refreshAfter: "2026-11-27T23:49:28Z"
+credentialRevisions:
+  ingester-worker: 84579f06-84db-44dd-a898-78d5838ae495
