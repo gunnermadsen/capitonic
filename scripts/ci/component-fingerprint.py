@@ -52,6 +52,16 @@ def fingerprint(component, revision):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--release-diff":
+        _, _, component, before, after = sys.argv
+        sibling_manifest = {
+            "polymarket-bot": "packages/market-data-ingester/Cargo.toml",
+            "ingester": "packages/polymarket-bot/Cargo.toml",
+        }.get(component)
+        paths = [p for p in INPUTS[component] if p not in ("Cargo.lock", sibling_manifest)]
+        subprocess.run(["git", "diff", "--name-only", before, after, "--", *paths], check=True)
+        sys.exit(0)
+
     component = sys.argv[1]
     revision = sys.argv[2] if len(sys.argv) > 2 else "HEAD"
     print(fingerprint(component, revision))

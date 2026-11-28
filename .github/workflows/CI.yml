@@ -125,6 +125,24 @@ jobs:
           ingester_tests="$ingester"
           db_migrate_tests="$db_migrate"
 
+          if [[ "$GITHUB_REF" == refs/heads/development ]]; then
+            for component in polymarket-bot ingester db-migrate; do
+              base="$(yq -er '.appVersion' "capitonic-helm-chart/charts/$component/Chart.yaml")"
+              production="$(git show "origin/production:capitonic-helm-chart/environments/production/$component.yaml")"
+              released="$(yq -er '.release.version' <<< "$production")"
+              [[ "$base" == "${released%-rc.*}" ]] || continue
+
+              source="$(yq -er '.release.sourceRevision' <<< "$production")"
+              changes="$(python3 scripts/ci/component-fingerprint.py --release-diff "$component" "$source" "$CURRENT_SHA")"
+              if [[ -n "$changes" ]]; then
+                printf '%s\n' "$changes"
+                echo "::error::$component image inputs changed. Bump its appVersion above $base."
+                exit 1
+              fi
+              printf -v "${component//-/_}" '%s' false
+            done
+          fi
+
           helm_inputs=(
             capitonic-helm-chart
             common/configs/alloy
