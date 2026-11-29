@@ -152,7 +152,7 @@ impl VerifiedRowKind {
 
     fn retention(self) -> Duration {
         match self {
-            Self::AccountPositions => Duration::hours(3),
+            Self::AccountPositions => Duration::zero(),
             Self::StrategyDecisions => Duration::hours(12),
             _ => Duration::days(self.retention_days()),
         }
@@ -766,7 +766,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn account_positions_require_s3_and_retain_three_hours() {
+    fn account_positions_require_s3_and_closed_windows_without_retention() {
         let drain = VerifiedRowsDrain::new(VerifiedRowKind::AccountPositions).unwrap();
         let now = DateTime::parse_from_rfc3339("2026-11-29T13:04:59Z")
             .unwrap()
@@ -775,7 +775,7 @@ mod tests {
             start: None,
             target: "s3".into(),
             strategy_key: drain.kind.key().into(),
-            cutoff: now - Duration::hours(3),
+            cutoff: now,
             dry_run: false,
             mode: DrainMode::Drain,
             execution: Default::default(),
@@ -786,7 +786,7 @@ mod tests {
             drain.validate_retention(&request, now).unwrap_err().code,
             "drain_retention_violation"
         );
-        request.cutoff = Utc::now() - Duration::hours(3) - Duration::seconds(1);
+        request.cutoff = Utc::now() - Duration::seconds(1);
         drain.validate_request(&request).unwrap();
         request.target = "ssd".into();
         assert_eq!(
@@ -795,7 +795,7 @@ mod tests {
         );
 
         let kind = drain.kind;
-        assert_eq!(kind.retention(), Duration::hours(3));
+        assert_eq!(kind.retention(), Duration::zero());
         assert_eq!(kind.window(), Duration::minutes(5));
         assert_eq!(
             kind.window_name(kind.closed_cutoff(now)),
