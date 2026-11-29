@@ -533,6 +533,13 @@ pub(crate) struct AccountLiveFillEvidence {
 }
 
 impl AccountTrade {
+    fn data_api_net_proceeds(&self) -> Option<Decimal> {
+        self.raw_payload
+            .get("usdc_size")
+            .or_else(|| self.raw_payload.get("usdcSize"))
+            .and_then(crate::fees::decimal_from_json)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         account_address: &str,
@@ -1981,9 +1988,7 @@ impl Store {
             bail!("manual live exit recognition requires complete sell evidence");
         }
         let net_proceeds = trade
-            .raw_payload
-            .get("usdcSize")
-            .and_then(crate::fees::decimal_from_json)
+            .data_api_net_proceeds()
             .context("manual live exit is missing Data API net proceeds")?;
         if net_proceeds <= Decimal::ZERO || net_proceeds > trade.notional {
             bail!("manual live exit has invalid Data API net proceeds");
@@ -4571,6 +4576,39 @@ mod tests {
             SELECT_RESOLVED_LIVE_PROCESS_SETTLEMENTS_SQL,
         },
     };
+
+    #[test]
+    fn account_trade_net_proceeds_accepts_v2_and_legacy_payloads() {
+        let mut trade = super::AccountTrade::new(
+            "wallet",
+            "token",
+            None,
+            "sell",
+            Decimal::ONE,
+            Decimal::ONE,
+            Utc::now(),
+            None,
+            None,
+            None,
+            "data_api",
+            serde_json::json!({}),
+        );
+        for raw in [
+            serde_json::json!({"usdc_size": "0.95"}),
+            serde_json::json!({"usdcSize": 0.95}),
+        ] {
+            trade.raw_payload = raw;
+            assert_eq!(trade.data_api_net_proceeds(), Some(Decimal::new(95, 2)));
+        }
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"usdc_size": null}),
+            serde_json::json!({"usdc_size": "invalid", "usdcSize": 0.95}),
+        ] {
+            trade.raw_payload = raw;
+            assert_eq!(trade.data_api_net_proceeds(), None);
+        }
+    }
 
     #[test]
     fn historical_process_json_is_readable_but_not_executable() {
