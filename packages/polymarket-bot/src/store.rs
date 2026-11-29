@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
@@ -603,6 +604,23 @@ pub struct AccountPositionSnapshot {
     pub snapshot_at: DateTime<Utc>,
     pub source: String,
     pub raw_payload: serde_json::Value,
+}
+
+impl AccountPositionSnapshot {
+    fn content_hash(&self) -> Result<Vec<u8>> {
+        // Observation identity and ingestion source do not change position content.
+        let content = serde_json::json!([
+            self.market_id,
+            self.size.normalize(),
+            self.avg_price.map(|value| value.normalize()),
+            self.current_price.map(|value| value.normalize()),
+            self.current_value.map(|value| value.normalize()),
+            self.cash_pnl.map(|value| value.normalize()),
+            self.percent_pnl.map(|value| value.normalize()),
+            self.raw_payload,
+        ]);
+        Ok(Sha256::digest(serde_json::to_vec(&content)?).to_vec())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3423,12 +3441,21 @@ impl Store {
     ) -> Result<bool> {
         let inserted = sqlx::query(
             r#"
+            WITH changed AS (
+                INSERT INTO polymarket.account_position_snapshot_state (
+                    account_address, token_id, content_hash
+                ) VALUES ($2, $3, $14)
+                ON CONFLICT (account_address, token_id) DO UPDATE
+                    SET content_hash = EXCLUDED.content_hash
+                    WHERE account_position_snapshot_state.content_hash
+                        IS DISTINCT FROM EXCLUDED.content_hash
+                RETURNING 1
+            )
             INSERT INTO polymarket.account_position_snapshots (
               snapshot_id, account_address, token_id, market_id, size, avg_price,
               current_price, current_value, cash_pnl, percent_pnl, snapshot_at, source, raw_payload
             )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-            ON CONFLICT (snapshot_id) DO NOTHING
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13 FROM changed
             "#,
         )
         .bind(snapshot.snapshot_id)
@@ -3444,6 +3471,7 @@ impl Store {
         .bind(snapshot.snapshot_at)
         .bind(&snapshot.source)
         .bind(&snapshot.raw_payload)
+        .bind(snapshot.content_hash()?)
         .execute(&self.pool)
         .await
         .context("failed to insert account position snapshot")?
@@ -4576,6 +4604,52 @@ mod tests {
             SELECT_RESOLVED_LIVE_PROCESS_SETTLEMENTS_SQL,
         },
     };
+
+    #[test]
+    fn snapshot_content_hash_ignores_observation_identity_but_preserves_changes() {
+        let snapshot = super::AccountPositionSnapshot {
+            snapshot_id: Uuid::new_v4(),
+            account_address: "wallet".into(),
+            token_id: "token".into(),
+            market_id: Some("market".into()),
+            size: dec!(2.50),
+            avg_price: Some(dec!(0.4)),
+            current_price: Some(dec!(0.5)),
+            current_value: Some(dec!(1.25)),
+            cash_pnl: None,
+            percent_pnl: Some(dec!(25)),
+            snapshot_at: Utc::now(),
+            source: "poll".into(),
+            raw_payload: serde_json::json!({"current_size":"2.5"}),
+        };
+        let hash = snapshot.content_hash().unwrap();
+        assert_eq!(hash.len(), 32);
+        let mut retry = snapshot.clone();
+        retry.snapshot_id = Uuid::new_v4();
+        retry.snapshot_at += chrono::Duration::seconds(1);
+        retry.source = "data_api".into();
+        retry.size = dec!(2.5000);
+        assert_eq!(hash, retry.content_hash().unwrap());
+        for field in [
+            "market_id",
+            "size",
+            "avg_price",
+            "current_price",
+            "current_value",
+            "cash_pnl",
+            "percent_pnl",
+            "raw_payload",
+        ] {
+            let mut changed = serde_json::to_value(&snapshot).unwrap();
+            changed[field] = match field {
+                "market_id" => serde_json::json!("other-market"),
+                "raw_payload" => serde_json::json!({"current_size":"3"}),
+                _ => serde_json::json!("3"),
+            };
+            let changed: super::AccountPositionSnapshot = serde_json::from_value(changed).unwrap();
+            assert_ne!(hash, changed.content_hash().unwrap(), "{field}");
+        }
+    }
 
     #[test]
     fn account_trade_net_proceeds_accepts_v2_and_legacy_payloads() {
