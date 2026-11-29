@@ -29,6 +29,22 @@ use super::common::{
 
 const BATCH_ROWS: usize = 1_000;
 
+const ACCOUNT_POSITION_COLUMNS: &[&str] = &[
+    "snapshot_id",
+    "account_address",
+    "token_id",
+    "market_id",
+    "size",
+    "avg_price",
+    "current_price",
+    "current_value",
+    "cash_pnl",
+    "percent_pnl",
+    "snapshot_at",
+    "source",
+    "raw_payload",
+];
+
 const DECISION_COLUMNS: &[&str] = &[
     "decision_id",
     "decision_at",
@@ -64,6 +80,7 @@ const RESOLUTION_COLUMNS: &[&str] = &["market_id", "source", "payload_sha256", "
 
 #[derive(Clone, Copy)]
 pub enum VerifiedRowKind {
+    AccountPositions,
     Goes,
     Hrrr,
     MarketPayload,
@@ -76,6 +93,7 @@ pub enum VerifiedRowKind {
 impl VerifiedRowKind {
     fn key(self) -> &'static str {
         match self {
+            Self::AccountPositions => "polymarket_account_position_snapshots",
             Self::StrategyDecisions => "polymarket_btc_strategy_decisions",
             Self::Goes => "goes_abi_features",
             Self::Hrrr => "hrrr_environment_features",
@@ -88,6 +106,7 @@ impl VerifiedRowKind {
 
     fn relation(self) -> &'static str {
         match self {
+            Self::AccountPositions => "polymarket.account_position_snapshots",
             Self::StrategyDecisions => "polymarket.btc_strategy_decisions",
             Self::Goes => "weather.goes_abi_features",
             Self::Hrrr => "weather.hrrr_environment_features",
@@ -101,13 +120,17 @@ impl VerifiedRowKind {
     fn schema(self) -> &'static str {
         match self {
             Self::Goes | Self::Hrrr => "weather",
-            Self::MarketPayload | Self::ReferenceEvidence | Self::StrategyDecisions => "polymarket",
+            Self::AccountPositions
+            | Self::MarketPayload
+            | Self::ReferenceEvidence
+            | Self::StrategyDecisions => "polymarket",
             Self::ContractPayload | Self::ResolutionPayload => "market_data",
         }
     }
 
     fn columns(self) -> &'static [&'static str] {
         match self {
+            Self::AccountPositions => ACCOUNT_POSITION_COLUMNS,
             Self::StrategyDecisions => DECISION_COLUMNS,
             Self::Goes => GOES_COLUMNS,
             Self::Hrrr => HRRR_COLUMNS,
@@ -120,7 +143,7 @@ impl VerifiedRowKind {
 
     fn retention_days(self) -> i64 {
         match self {
-            Self::StrategyDecisions => 0,
+            Self::AccountPositions | Self::StrategyDecisions => 0,
             Self::Goes | Self::Hrrr => 0,
             Self::MarketPayload | Self::ContractPayload | Self::ResolutionPayload => 5,
             Self::ReferenceEvidence => 3,
@@ -129,6 +152,7 @@ impl VerifiedRowKind {
 
     fn retention(self) -> Duration {
         match self {
+            Self::AccountPositions => Duration::hours(3),
             Self::StrategyDecisions => Duration::hours(12),
             _ => Duration::days(self.retention_days()),
         }
@@ -136,7 +160,7 @@ impl VerifiedRowKind {
 
     fn window(self) -> Duration {
         match self {
-            Self::StrategyDecisions => Duration::minutes(5),
+            Self::AccountPositions | Self::StrategyDecisions => Duration::minutes(5),
             _ => Duration::days(1),
         }
     }
@@ -157,13 +181,16 @@ impl VerifiedRowKind {
 
     fn window_name(self, start: DateTime<Utc>) -> String {
         match self {
-            Self::StrategyDecisions => start.format("%Y-%m-%dT%H:%MZ").to_string(),
+            Self::AccountPositions | Self::StrategyDecisions => {
+                start.format("%Y-%m-%dT%H:%MZ").to_string()
+            }
             _ => start.format("%Y-%m-%d").to_string(),
         }
     }
 
     fn root_env(self) -> &'static str {
         match self {
+            Self::AccountPositions => "INGESTER_ACCOUNT_POSITION_SNAPSHOTS_LAKE_ROOT",
             Self::StrategyDecisions => "INGESTER_BTC_STRATEGY_DECISIONS_LAKE_ROOT",
             Self::Goes => "INGESTER_GOES_ABI_FEATURES_LAKE_ROOT",
             Self::Hrrr => "INGESTER_HRRR_ENVIRONMENT_FEATURES_LAKE_ROOT",
@@ -176,6 +203,9 @@ impl VerifiedRowKind {
 
     fn default_root(self) -> &'static str {
         match self {
+            Self::AccountPositions => {
+                "/var/lib/verified-drains/polymarket/account-position-snapshots"
+            }
             Self::StrategyDecisions => "/var/lib/verified-drains/polymarket/btc-strategy-decisions",
             Self::Goes => "/var/lib/weather/curated/drains/goes-abi-features",
             Self::Hrrr => "/var/lib/weather/curated/drains/hrrr-environment-features",
@@ -196,7 +226,7 @@ impl VerifiedRowKind {
 
     fn row_json_sql(self) -> &'static str {
         match self {
-            Self::StrategyDecisions => "to_jsonb(t)::text",
+            Self::AccountPositions | Self::StrategyDecisions => "to_jsonb(t)::text",
             Self::Goes | Self::Hrrr => "to_jsonb(t)::text",
             Self::MarketPayload => "jsonb_build_object('market_id',t.market_id,'raw_payload',t.raw_payload,'validation_errors',t.validation_errors)::text",
             Self::ReferenceEvidence => "jsonb_build_object('fact_id',t.fact_id,'evidence',t.evidence)::text",
@@ -207,6 +237,7 @@ impl VerifiedRowKind {
 
     fn where_sql(self) -> &'static str {
         match self {
+            Self::AccountPositions => "t.snapshot_at >= $1 AND t.snapshot_at < $2",
             Self::StrategyDecisions => DECISION_FILTER,
             Self::Goes | Self::Hrrr => "t.decision_time >= $1 AND t.decision_time < $2",
             Self::MarketPayload => "t.window_start >= $1 AND t.window_start < $2 AND t.official_outcome IS NOT NULL AND NOT EXISTS (SELECT 1 FROM polymarket.btc_official_resolution_watches watch WHERE watch.market_id=t.market_id AND watch.status IN ('pending','expired')) AND (t.raw_payload <> '{}'::jsonb OR t.validation_errors <> '[]'::jsonb)",
@@ -226,6 +257,7 @@ impl VerifiedRowKind {
 
     fn time_column(self) -> &'static str {
         match self {
+            Self::AccountPositions => "snapshot_at",
             Self::StrategyDecisions => "decision_at",
             Self::Goes | Self::Hrrr => "decision_time",
             Self::MarketPayload | Self::ContractPayload | Self::ResolutionPayload => "window_start",
@@ -270,6 +302,20 @@ impl VerifiedRowsDrain {
         })
     }
 
+    fn validate_retention(
+        &self,
+        request: &DrainRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(), DrainExecutionError> {
+        if request.mode.removes_source_data() && request.cutoff > now - self.kind.retention() {
+            return Err(invalid(
+                "drain_retention_violation",
+                "cutoff violates row drain buffer",
+            ));
+        }
+        Ok(())
+    }
+
     fn schema(&self) -> Arc<Schema> {
         let mut fields = vec![Field::new("source_row_json", DataType::Utf8, false)];
         fields.extend(
@@ -292,9 +338,17 @@ impl VerifiedRowsDrain {
     }
 
     fn days_query(&self) -> String {
-        if matches!(self.kind, VerifiedRowKind::StrategyDecisions) {
+        if matches!(
+            self.kind,
+            VerifiedRowKind::AccountPositions | VerifiedRowKind::StrategyDecisions
+        ) {
+            let time = self.kind.time_column();
+            let id = match self.kind {
+                VerifiedRowKind::AccountPositions => "snapshot_id",
+                _ => "decision_id",
+            };
             return format!(
-                "WITH earliest AS (SELECT date_bin('5 minutes',t.decision_at,'1970-01-01'::timestamptz) AS start FROM {} t WHERE {} ORDER BY t.decision_at,t.decision_id LIMIT 1) SELECT date_bin('5 minutes',t.decision_at,'1970-01-01'::timestamptz) AS day, sum(pg_column_size(t))::bigint AS size_bytes FROM {} t CROSS JOIN earliest WHERE {} AND t.decision_at >= earliest.start AND t.decision_at < earliest.start + interval '1 hour' GROUP BY day ORDER BY day",
+                "WITH earliest AS (SELECT date_bin('5 minutes',t.{time},'1970-01-01'::timestamptz) AS start FROM {} t WHERE {} ORDER BY t.{time},t.{id} LIMIT 1) SELECT date_bin('5 minutes',t.{time},'1970-01-01'::timestamptz) AS day, sum(pg_column_size(t))::bigint AS size_bytes FROM {} t CROSS JOIN earliest WHERE {} AND t.{time} >= earliest.start AND t.{time} < earliest.start + interval '1 hour' GROUP BY day ORDER BY day",
                 self.kind.relation(), self.kind.where_sql(), self.kind.relation(), self.kind.where_sql(),
             );
         }
@@ -554,6 +608,12 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
 
     fn validate_request(&self, request: &DrainRequest) -> Result<(), DrainExecutionError> {
         request.validate_target()?;
+        if matches!(self.kind, VerifiedRowKind::AccountPositions) && request.target != "s3" {
+            return Err(invalid(
+                "drain_target_invalid",
+                "account position snapshots require S3",
+            ));
+        }
         if request.strategy_key != self.kind.key() {
             return Err(invalid(
                 "drain_strategy_mismatch",
@@ -564,14 +624,7 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
             .execution
             .validate()
             .map_err(|error| invalid("drain_execution_selector_invalid", error.to_string()))?;
-        if request.mode.removes_source_data() && request.cutoff > Utc::now() - self.kind.retention()
-        {
-            return Err(invalid(
-                "drain_retention_violation",
-                "cutoff violates row drain buffer",
-            ));
-        }
-        Ok(())
+        self.validate_retention(request, Utc::now())
     }
 
     async fn execute_drain(
@@ -681,7 +734,10 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
                 }
                 super::common::release_materialized(&context).await?;
             }
-            if !matches!(self.kind, VerifiedRowKind::StrategyDecisions) {
+            if !matches!(
+                self.kind,
+                VerifiedRowKind::AccountPositions | VerifiedRowKind::StrategyDecisions
+            ) {
                 break;
             }
             let Some(next_start) = next_start else {
@@ -708,6 +764,112 @@ impl DrainWorkerStrategy for VerifiedRowsDrain {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn account_positions_require_s3_and_retain_three_hours() {
+        let drain = VerifiedRowsDrain::new(VerifiedRowKind::AccountPositions).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-29T13:04:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut request = DrainRequest {
+            start: None,
+            target: "s3".into(),
+            strategy_key: drain.kind.key().into(),
+            cutoff: now - Duration::hours(3),
+            dry_run: false,
+            mode: DrainMode::Drain,
+            execution: Default::default(),
+        };
+        drain.validate_retention(&request, now).unwrap();
+        request.cutoff += Duration::microseconds(1);
+        assert_eq!(
+            drain.validate_retention(&request, now).unwrap_err().code,
+            "drain_retention_violation"
+        );
+        request.cutoff = Utc::now() - Duration::hours(3) - Duration::seconds(1);
+        drain.validate_request(&request).unwrap();
+        request.target = "ssd".into();
+        assert_eq!(
+            drain.validate_request(&request).unwrap_err().code,
+            "drain_target_invalid"
+        );
+
+        let kind = drain.kind;
+        assert_eq!(kind.retention(), Duration::hours(3));
+        assert_eq!(kind.window(), Duration::minutes(5));
+        assert_eq!(
+            kind.window_name(kind.closed_cutoff(now)),
+            "2026-11-29T13:00Z"
+        );
+        assert_eq!(
+            kind.first_full_window(now),
+            kind.closed_cutoff(now) + Duration::minutes(5)
+        );
+        assert_eq!(
+            kind.where_sql(),
+            "t.snapshot_at >= $1 AND t.snapshot_at < $2"
+        );
+        assert!(drain
+            .days_query()
+            .contains("ORDER BY t.snapshot_at,t.snapshot_id LIMIT 1"));
+        assert!(drain.days_query().contains("interval '1 hour'"));
+    }
+
+    #[tokio::test]
+    async fn account_position_parquet_preserves_source_and_rejects_changed_columns() {
+        let drain = VerifiedRowsDrain::new(VerifiedRowKind::AccountPositions).unwrap();
+        let source = r#"{"snapshot_id":"00000000-0000-0000-0000-000000000001","account_address":"0x123","token_id":"token-1","market_id":null,"size":12.5000000000,"avg_price":0.12500000,"current_price":null,"current_value":null,"cash_pnl":-1.2500000000,"percent_pnl":null,"snapshot_at":"2026-11-28T00:00:00+00:00","source":"poll","raw_payload":{"nested":[null,true,{"size":"12.5000000000"}]}}"#;
+        let expected = format!("{:x}", Sha256::digest(source.as_bytes()));
+        let batch = drain.batch(vec![source.to_owned()]).unwrap();
+        assert_eq!(batch.num_columns(), 14);
+        for (index, name) in ACCOUNT_POSITION_COLUMNS.iter().enumerate() {
+            assert_eq!(batch.schema().field(index + 1).name(), *name);
+        }
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("account-positions.parquet");
+        let (sender, writer) = start_writer(path.clone(), drain.schema());
+        sender.send(batch.clone()).await.unwrap();
+        finish_writer(sender, writer).await.unwrap();
+        verify_source_rows(&path, ACCOUNT_POSITION_COLUMNS, &expected)
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_source_rows(&path, ACCOUNT_POSITION_COLUMNS, &"0".repeat(64))
+                .await
+                .unwrap_err()
+                .code,
+            "drain_source_payload_mismatch"
+        );
+
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(StringArray::from(vec!["changed-snapshot-id"]));
+        let changed = RecordBatch::try_new(drain.schema(), columns).unwrap();
+        let changed_path = directory.path().join("changed.parquet");
+        let (sender, writer) = start_writer(changed_path.clone(), drain.schema());
+        sender.send(changed).await.unwrap();
+        finish_writer(sender, writer).await.unwrap();
+        assert_eq!(
+            verify_source_rows(&changed_path, ACCOUNT_POSITION_COLUMNS, &expected)
+                .await
+                .unwrap_err()
+                .code,
+            "drain_column_parity_failed"
+        );
+
+        let mut fields: Value = serde_json::from_str(source).unwrap();
+        fields.as_object_mut().unwrap().remove("snapshot_id");
+        assert_eq!(
+            drain.batch(vec![fields.to_string()]).unwrap_err().code,
+            "drain_source_schema_changed"
+        );
+        let mut fields: Value = serde_json::from_str(source).unwrap();
+        fields["unexpected"] = json!(true);
+        assert_eq!(
+            drain.batch(vec![fields.to_string()]).unwrap_err().code,
+            "drain_source_schema_changed"
+        );
+    }
 
     #[test]
     fn decisions_preserve_trading_evidence_and_bound_source_windows() {
@@ -802,6 +964,7 @@ mod tests {
         assert_eq!(GOES_COLUMNS.len(), 43);
         assert_eq!(HRRR_COLUMNS.len(), 29);
         for kind in [
+            VerifiedRowKind::AccountPositions,
             VerifiedRowKind::Goes,
             VerifiedRowKind::Hrrr,
             VerifiedRowKind::MarketPayload,
