@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -154,9 +154,7 @@ pub async fn reconcile_account_positions(
         "poll" => "poll",
         _ => "data_api",
     };
-    // Freeze the activity window before starting offset pagination. Without an upper bound, a
-    // newly inserted account event can shift every later page and make a clean reconciliation
-    // silently skip or duplicate evidence.
+    // Freeze the activity window and retain its filters across cursor requests.
     let activity_window_end = Utc::now();
     let activity_window_start = activity_window_end - chrono::Duration::hours(lookback_hours);
     let start = activity_window_start.timestamp();
@@ -164,8 +162,8 @@ pub async fn reconcile_account_positions(
     activity_query.limit = Some(DATA_API_RECONCILIATION_PAGE_SIZE);
     activity_query.start = Some(start);
     activity_query.end = Some(activity_window_end.timestamp());
-    activity_query.sort_by = Some("timestamp".to_string());
-    activity_query.sort_direction = Some("desc".to_string());
+    activity_query.sort_by = Some("TIMESTAMP".to_string());
+    activity_query.sort_direction = Some("DESC".to_string());
     activity_query.activity_types = vec!["TRADE".to_string()];
     let activities = fetch_bounded_activity(data_api, activity_query).await?;
     let redemption_activities = if let Some(process_id) = process_id {
@@ -184,8 +182,8 @@ pub async fn reconcile_account_positions(
             redemption_query.limit = Some(DATA_API_RECONCILIATION_PAGE_SIZE);
             redemption_query.start = Some(redemption_start);
             redemption_query.end = Some(activity_window_end.timestamp());
-            redemption_query.sort_by = Some("timestamp".to_string());
-            redemption_query.sort_direction = Some("desc".to_string());
+            redemption_query.sort_by = Some("TIMESTAMP".to_string());
+            redemption_query.sort_direction = Some("DESC".to_string());
             redemption_query.activity_types = vec!["REDEEM".to_string()];
             fetch_bounded_activity(data_api, redemption_query).await?
         } else {
@@ -197,9 +195,12 @@ pub async fn reconcile_account_positions(
     let mut trades = activities
         .iter()
         .filter(|activity| is_trade_activity(activity))
-        .filter_map(|activity| {
+        .map(|activity| {
             account_trade_from_activity(&account_address, activity, trade_source)
+                .context("Data API trade could not be normalized")
         })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
         .filter(|trade| {
             request
                 .token_id
@@ -253,12 +254,17 @@ pub async fn reconcile_account_positions(
     let mut positions_query = PositionsQuery::for_user(account_address.clone());
     positions_query.limit = Some(DATA_API_RECONCILIATION_PAGE_SIZE);
     positions_query.size_threshold = Some(Decimal::ZERO);
+    positions_query.status = Some("OPEN".to_string());
+    positions_query.include_archived = Some(true);
     let positions = fetch_bounded_positions(data_api, positions_query).await?;
     let snapshots = positions
         .iter()
-        .filter_map(|position| {
+        .map(|position| {
             account_position_snapshot_from_data_api(&account_address, position, trade_source)
+                .context("Data API position could not be normalized")
         })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
         .filter(|snapshot| {
             request
                 .token_id
@@ -562,19 +568,86 @@ async fn fetch_bounded_activity(
 ) -> Result<Vec<DataApiActivity>> {
     let mut rows = Vec::new();
     let mut seen_pages = HashSet::new();
-    let mut offset = query.offset.unwrap_or(0);
+    let mut seen_cursors = HashSet::new();
+    if let Some(cursor) = &query.cursor {
+        seen_cursors.insert(cursor.clone());
+    }
     query.limit = Some(DATA_API_RECONCILIATION_PAGE_SIZE);
     for _ in 0..MAX_DATA_API_RECONCILIATION_REQUESTS {
-        query.offset = Some(offset);
         let page = data_api.fetch_activity(&query).await?;
-        let continue_paging =
-            append_bounded_data_api_page(&mut rows, &mut seen_pages, page, "activity")?;
-        if !continue_paging {
-            return Ok(rows);
+        let data = page.data.unwrap_or_default();
+        for activity in &data {
+            let wallet = activity
+                .proxy_wallet
+                .as_deref()
+                .filter(|wallet| !wallet.trim().is_empty())
+                .context("Data API activity is missing its wallet")?;
+            let kind = activity
+                .activity_type
+                .as_deref()
+                .context("Data API activity is missing its type")?;
+            ensure!(
+                query.activity_types.is_empty()
+                    || query.activity_types.iter().any(|expected| expected == kind),
+                "Data API activity did not match the requested type"
+            );
+            if !wallet.eq_ignore_ascii_case(&query.user) {
+                continue;
+            }
+            ensure!(
+                activity.asset.as_deref().is_some_and(|token| {
+                    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
+                }) && activity
+                    .condition_id
+                    .as_deref()
+                    .is_some_and(|condition| is_prefixed_hex(condition, 32))
+                    && activity
+                        .transaction_hash
+                        .as_deref()
+                        .is_some_and(|transaction| is_prefixed_hex(transaction, 32))
+                    && activity.size.is_some_and(|size| size >= Decimal::ZERO)
+                    && activity.timestamp.is_some_and(|timestamp| {
+                        timestamp > 0
+                            && Utc.timestamp_opt(timestamp, 0).single().is_some()
+                            && query.start.is_none_or(|start| timestamp >= start)
+                            && query.end.is_none_or(|end| timestamp <= end)
+                    }),
+                "Data API activity is missing required accounting evidence"
+            );
+            if kind == "TRADE" {
+                ensure!(
+                    activity.size.is_some_and(|size| size > Decimal::ZERO)
+                        && activity
+                            .price
+                            .is_some_and(|price| price >= Decimal::ZERO && price <= Decimal::ONE)
+                        && activity.side.as_deref().and_then(normalize_side).is_some(),
+                    "Data API trade has invalid economics"
+                );
+            }
+            if kind == "REDEEM" {
+                ensure!(
+                    activity
+                        .usdc_size
+                        .is_some_and(|payout| payout >= Decimal::ZERO),
+                    "Data API redemption is missing its payout"
+                );
+            }
         }
-        offset = offset
-            .checked_add(DATA_API_RECONCILIATION_PAGE_SIZE)
-            .ok_or_else(|| anyhow::anyhow!("Polymarket Data API activity offset overflow"))?;
+        append_bounded_data_api_page(&mut rows, &mut seen_pages, data, "activity")?;
+        let Some(cursor) = page.pagination.next_cursor else {
+            rows.retain(|activity| {
+                activity
+                    .proxy_wallet
+                    .as_deref()
+                    .is_some_and(|wallet| wallet.eq_ignore_ascii_case(&query.user))
+            });
+            return Ok(rows);
+        };
+        ensure!(
+            seen_cursors.insert(cursor.clone()),
+            "Data API repeated an activity cursor"
+        );
+        query.cursor = Some(cursor);
     }
     bail!(
         "Polymarket Data API activity exceeds the bounded {}-row reconciliation window",
@@ -588,19 +661,70 @@ async fn fetch_bounded_positions(
 ) -> Result<Vec<DataApiPosition>> {
     let mut rows = Vec::new();
     let mut seen_pages = HashSet::new();
-    let mut offset = query.offset.unwrap_or(0);
+    let mut seen_cursors = HashSet::new();
+    if let Some(cursor) = &query.cursor {
+        seen_cursors.insert(cursor.clone());
+    }
     query.limit = Some(DATA_API_RECONCILIATION_PAGE_SIZE);
     for _ in 0..MAX_DATA_API_RECONCILIATION_REQUESTS {
-        query.offset = Some(offset);
         let page = data_api.fetch_positions(&query).await?;
-        let continue_paging =
-            append_bounded_data_api_page(&mut rows, &mut seen_pages, page, "positions")?;
-        if !continue_paging {
-            return Ok(rows);
+        let data = page.data.unwrap_or_default();
+        for position in &data {
+            ensure!(
+                position
+                    .proxy_wallet
+                    .as_deref()
+                    .is_some_and(|wallet| wallet.eq_ignore_ascii_case(&query.user))
+                    && position.asset.as_deref().is_some_and(|token| {
+                        !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                    && position
+                        .condition_id
+                        .as_deref()
+                        .is_some_and(|condition| is_prefixed_hex(condition, 32))
+                    && position.size.is_some_and(|size| size >= Decimal::ZERO)
+                    && position.redeemable.is_some(),
+                "Data API position is missing required accounting evidence"
+            );
+            ensure!(
+                matches!(
+                    position
+                        .extra
+                        .get("status")
+                        .and_then(serde_json::Value::as_str),
+                    Some("OPEN" | "REDEEMABLE")
+                ),
+                "Data API position has an unexpected status"
+            );
+            if position
+                .extra
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                == Some("REDEEMABLE")
+            {
+                ensure!(
+                    position.redeemable == Some(true),
+                    "Data API redeemable position has inconsistent flags"
+                );
+            }
+            if position.redeemable == Some(true) {
+                ensure!(
+                    position
+                        .current_value
+                        .is_some_and(|value| value >= Decimal::ZERO),
+                    "Data API redeemable position is missing its valuation"
+                );
+            }
         }
-        offset = offset
-            .checked_add(DATA_API_RECONCILIATION_PAGE_SIZE)
-            .ok_or_else(|| anyhow::anyhow!("Polymarket Data API positions offset overflow"))?;
+        append_bounded_data_api_page(&mut rows, &mut seen_pages, data, "positions")?;
+        let Some(cursor) = page.pagination.next_cursor else {
+            return Ok(rows);
+        };
+        ensure!(
+            seen_cursors.insert(cursor.clone()),
+            "Data API repeated a positions cursor"
+        );
+        query.cursor = Some(cursor);
     }
     bail!(
         "Polymarket Data API positions exceed the bounded {}-row reconciliation window",
@@ -695,7 +819,10 @@ fn account_trade_from_activity(
     let price = activity.price?;
     let size = activity.size?;
     let timestamp = timestamp_from_raw(activity.timestamp?)?;
-    let mut raw_payload = serde_json::to_value(activity).ok()?;
+    let mut raw_payload = match &activity.upstream_payload {
+        Some(raw) => raw.clone(),
+        None => serde_json::to_value(activity).ok()?,
+    };
     if let serde_json::Value::Object(object) = &mut raw_payload {
         object.insert("normalizer_source".to_string(), serde_json::json!(source));
     }
@@ -804,7 +931,10 @@ fn live_redemption_from_activity(
         .filter(|value| is_prefixed_hex(value, 32))
         .ok_or_else(|| anyhow::anyhow!("positive REDEEM activity has an invalid transactionHash"))?
         .to_ascii_lowercase();
-    let mut raw_payload = serde_json::to_value(activity)?;
+    let mut raw_payload = match &activity.upstream_payload {
+        Some(raw) => raw.clone(),
+        None => serde_json::to_value(activity)?,
+    };
     if let serde_json::Value::Object(object) = &mut raw_payload {
         object.insert("normalizer_source".to_string(), serde_json::json!(source));
     }
@@ -1017,7 +1147,10 @@ fn account_position_snapshot_from_data_api(
     source: &str,
 ) -> Option<AccountPositionSnapshot> {
     let token_id = position.asset.clone()?;
-    let raw_payload = serde_json::to_value(position).ok()?;
+    let raw_payload = match &position.upstream_payload {
+        Some(raw) => raw.clone(),
+        None => serde_json::to_value(position).ok()?,
+    };
     Some(AccountPositionSnapshot {
         snapshot_id: Uuid::new_v4(),
         account_address: account_address.to_ascii_lowercase(),
@@ -1099,6 +1232,283 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use super::*;
+
+    const V2_WALLET: &str = "0x1111111111111111111111111111111111111111";
+    type V2Requests = std::sync::Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>;
+
+    fn v2_record(positions: bool, token: &str) -> serde_json::Value {
+        if positions {
+            serde_json::json!({
+                "proxy_wallet": V2_WALLET,
+                "condition_id": format!("0x{}", "1".repeat(64)),
+                "token_id": token, "status": "OPEN", "redeemable": false,
+                "current_size": "2.5", "avg_price": "0.4", "current_price": "0.42",
+                "current_value": null, "total_pnl": "9.25"
+            })
+        } else {
+            serde_json::json!({
+                "proxy_wallet": V2_WALLET,
+                "condition_id": format!("0x{}", "1".repeat(64)),
+                "token_id": token, "type": "TRADE", "timestamp": 1700000000,
+                "transaction_hash": format!("0x{}", "2".repeat(64)),
+                "side": "BUY", "price": "0.42", "size": "2.5"
+            })
+        }
+    }
+
+    fn v2_page(rows: Vec<serde_json::Value>, cursor: Option<&str>) -> serde_json::Value {
+        serde_json::json!({"data": rows, "pagination": {
+            "has_more": cursor.is_some(), "next_cursor": cursor
+        }})
+    }
+
+    async fn v2_mock(
+        positions: bool,
+        pages: Vec<serde_json::Value>,
+    ) -> (DataApiClient, V2Requests, tokio::task::JoinHandle<()>) {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use std::{
+            collections::VecDeque,
+            sync::{Arc, Mutex},
+        };
+        let pending = Arc::new(Mutex::new(VecDeque::from(pages)));
+        let requests: V2Requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let app = Router::new().route(
+            if positions {
+                "/v2/positions"
+            } else {
+                "/v2/activity"
+            },
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let pending = pending.clone();
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(query);
+                    Json(
+                        pending
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .expect("unexpected request"),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (
+            DataApiClient::new(format!("http://{address}")),
+            requests,
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn cursor_cycles_are_rejected_independently_of_duplicate_pages() {
+        for positions in [false, true] {
+            let first = v2_record(positions, "1");
+            let second = v2_record(positions, "2");
+            assert_ne!(first, second);
+            let (client, requests, server) = v2_mock(
+                positions,
+                vec![
+                    v2_page(vec![first], Some("again")),
+                    v2_page(vec![second], Some("again")),
+                ],
+            )
+            .await;
+            let error = if positions {
+                fetch_bounded_positions(&client, PositionsQuery::for_user(V2_WALLET))
+                    .await
+                    .unwrap_err()
+            } else {
+                let mut query = ActivityQuery::for_user(V2_WALLET);
+                query.activity_types = vec!["TRADE".to_string()];
+                fetch_bounded_activity(&client, query).await.unwrap_err()
+            };
+            server.abort();
+            assert_eq!(
+                error.to_string(),
+                if positions {
+                    "Data API repeated a positions cursor"
+                } else {
+                    "Data API repeated an activity cursor"
+                }
+            );
+            assert_eq!(requests.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn positions_preserve_coverage_filters_and_original_payloads() {
+        let mut open = v2_record(true, "1");
+        open["current_size"] = serde_json::json!("0");
+        open["archived"] = serde_json::json!(true);
+        let mut redeemable = v2_record(true, "2");
+        redeemable["status"] = serde_json::json!("REDEEMABLE");
+        redeemable["redeemable"] = serde_json::json!(true);
+        redeemable["current_value"] = serde_json::json!(0);
+        let (client, requests, server) = v2_mock(
+            true,
+            vec![
+                v2_page(vec![open.clone()], Some("second")),
+                v2_page(Vec::new(), Some("third")),
+                v2_page(vec![redeemable.clone()], None),
+            ],
+        )
+        .await;
+        let mut query = PositionsQuery::for_user(V2_WALLET);
+        query.status = Some("OPEN".to_string());
+        query.include_archived = Some(true);
+        query.size_threshold = Some(Decimal::ZERO);
+        let positions = fetch_bounded_positions(&client, query).await.unwrap();
+        server.abort();
+        assert_eq!(positions.len(), 2);
+        let snapshot =
+            account_position_snapshot_from_data_api(V2_WALLET, &positions[0], "poll").unwrap();
+        assert_eq!(snapshot.size, Decimal::ZERO);
+        assert_eq!(snapshot.current_value, None);
+        assert_eq!(snapshot.cash_pnl, None);
+        assert_eq!(snapshot.raw_payload, open);
+        let losing =
+            account_position_snapshot_from_data_api(V2_WALLET, &positions[1], "poll").unwrap();
+        assert!(is_settled_zero_payout_position(&losing));
+        assert_eq!(losing.raw_payload, redeemable);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            let mut filters = request.clone();
+            filters.remove("cursor");
+            assert_eq!(filters, requests[0]);
+            assert_eq!(request["status"], "OPEN");
+            assert_eq!(request["include_archived"], "true");
+            assert_eq!(request["filter_type"], "TOKENS");
+            assert_eq!(request["filter_amount"], "0");
+            assert!(!request.contains_key("offset"));
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_position_evidence_cannot_become_a_valid_snapshot() {
+        let mut invalid = Vec::new();
+        for field in [
+            "proxy_wallet",
+            "condition_id",
+            "token_id",
+            "current_size",
+            "redeemable",
+            "status",
+        ] {
+            let mut row = v2_record(true, "1");
+            row.as_object_mut().unwrap().remove(field);
+            invalid.push(row);
+        }
+        for status in ["CLOSED", "UNKNOWN"] {
+            let mut row = v2_record(true, "1");
+            row["status"] = serde_json::json!(status);
+            invalid.push(row);
+        }
+        let mut unvalued = v2_record(true, "1");
+        unvalued["status"] = serde_json::json!("REDEEMABLE");
+        unvalued["redeemable"] = serde_json::json!(true);
+        invalid.push(unvalued);
+        for row in invalid {
+            let (client, _, server) = v2_mock(true, vec![v2_page(vec![row], None)]).await;
+            let result =
+                fetch_bounded_positions(&client, PositionsQuery::for_user(V2_WALLET)).await;
+            server.abort();
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_owned_activity_is_rejected_before_accounting() {
+        for field in [
+            "proxy_wallet",
+            "condition_id",
+            "token_id",
+            "type",
+            "timestamp",
+            "transaction_hash",
+            "size",
+            "price",
+            "side",
+        ] {
+            let mut row = v2_record(false, "1");
+            row.as_object_mut().unwrap().remove(field);
+            let (client, _, server) = v2_mock(false, vec![v2_page(vec![row], None)]).await;
+            let mut query = ActivityQuery::for_user(V2_WALLET);
+            query.activity_types = vec!["TRADE".to_string()];
+            let result = fetch_bounded_activity(&client, query).await;
+            server.abort();
+            assert!(result.is_err(), "{field}");
+        }
+        let mut redemption = v2_record(false, "1");
+        redemption["type"] = serde_json::json!("REDEEM");
+        let (client, _, server) = v2_mock(false, vec![v2_page(vec![redemption], None)]).await;
+        let mut query = ActivityQuery::for_user(V2_WALLET);
+        query.activity_types = vec!["REDEEM".to_string()];
+        let result = fetch_bounded_activity(&client, query).await;
+        server.abort();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Data API redemption is missing its payout"
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_walk_preserves_filters_wallet_scope_and_trade_identity() {
+        let mut foreign = v2_record(false, "2");
+        foreign["proxy_wallet"] = serde_json::json!("0x2222222222222222222222222222222222222222");
+        let raw = v2_record(false, "1");
+        let (client, requests, server) = v2_mock(
+            false,
+            vec![
+                v2_page(vec![foreign], Some("second")),
+                v2_page(Vec::new(), Some("third")),
+                v2_page(vec![raw.clone()], None),
+            ],
+        )
+        .await;
+        let mut query = ActivityQuery::for_user(V2_WALLET);
+        query.activity_types = vec!["TRADE".to_string()];
+        query.start = Some(1699999999);
+        query.end = Some(1700000001);
+        query.sort_by = Some("TIMESTAMP".to_string());
+        query.sort_direction = Some("DESC".to_string());
+        let activities = fetch_bounded_activity(&client, query).await.unwrap();
+        server.abort();
+        assert_eq!(activities.len(), 1);
+        let legacy: DataApiActivity = serde_json::from_value(serde_json::json!({
+            "proxyWallet": V2_WALLET, "conditionId": format!("0x{}", "1".repeat(64)),
+            "asset": "1", "type": "TRADE", "timestamp": 1700000000,
+            "transactionHash": format!("0x{}", "2".repeat(64)),
+            "side": "BUY", "price": "0.4200", "size": "2.500"
+        }))
+        .unwrap();
+        let before = account_trade_from_activity(V2_WALLET, &legacy, "poll").unwrap();
+        let after = account_trade_from_activity(V2_WALLET, &activities[0], "poll").unwrap();
+        assert_eq!(before.account_trade_id, after.account_trade_id);
+        assert_eq!(before.notional, after.notional);
+        let mut expected = raw;
+        expected["normalizer_source"] = serde_json::json!("poll");
+        assert_eq!(after.raw_payload, expected);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            let mut filters = request.clone();
+            filters.remove("cursor");
+            assert_eq!(filters, requests[0]);
+            assert_eq!(request["start"], "1699999999");
+            assert_eq!(request["end"], "1700000001");
+            assert_eq!(request["type"], "TRADE");
+            assert!(!request.contains_key("offset"));
+        }
+    }
 
     #[test]
     fn websocket_trade_normalizes_to_account_trade() {
