@@ -112,7 +112,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       live: ${{ steps.admission.outputs.live }}
-      migrations: ${{ steps.admission.outputs.migrations }}
     steps:
       - name: Admit approved merged release or planning only
         id: admission
@@ -142,22 +141,9 @@ jobs:
           ' <<< "$release" >/dev/null
           if [[ ",$DEPLOY_COMPONENTS," == *,db-migrate,* ]]; then
             head="$(jq -er '.head.sha' <<< "$release")"
-            merged="$(jq -er '.merged_at' <<< "$release")"
             # Compare the reviewed tree with the merge result, including the image pins.
             tree="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha)"
             [[ "$tree" == "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)" ]]
-            approved="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$number/comments" |
-              jq -sr --arg user "$RELEASE_APPROVER" --arg head "$head" --arg merged "$merged" '
-                [ .[][] | select(.user.login == $user and .updated_at <= $merged)
-                  | .body | gsub("\r"; "") | split("\n")
-                  | select(.[0] == "APPROVE PRODUCTION MIGRATIONS" and .[1] == ("revision=" + $head)) ]
-                | if length == 0 then ""
-                  elif length == 1 and (.[0] | length == 3) and
-                       (.[0][2] | test("^migrations=[0-9]{13}(,[0-9]{13})*$"))
-                  then .[0][2] | ltrimstr("migrations=")
-                  else error("Invalid or ambiguous migration approval") end')"
-            [[ -z "$approved" || "$approved" =~ ^[0-9]{13}(,[0-9]{13})*$ ]]
-            echo "migrations=$approved" >> "$GITHUB_OUTPUT"
           fi
           # The maintainer's manual GitHub PR merge authorizes release; a separate self-review is not required.
           echo 'live=true' >> "$GITHUB_OUTPUT"
@@ -227,7 +213,7 @@ jobs:
       DEPLOYMENT_SCOPE: selected
       DEPLOY_COMPONENTS: ${{ needs.validate.outputs.deploy_components }}
       PROMOTE_COMPONENTS: ${{ needs.validate.outputs.promote_components }}
-      APPROVED_MIGRATIONS: ${{ needs.admission.outputs.migrations }}
+      APPROVED_MIGRATIONS: ''
     steps:
       - uses: actions/checkout@v6
         with:
@@ -247,12 +233,20 @@ jobs:
           echo "$expected  /tmp/yq" | sha256sum -c -
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
       - name: Verify migration inputs against the approved runner
-        if: env.APPROVED_MIGRATIONS != ''
+        if: contains(format(',{0},', env.DEPLOY_COMPONENTS), ',db-migrate,')
+        env:
+          BASELINE: ${{ needs.validate.outputs.baseline }}
         run: |
           set -euo pipefail
           values=capitonic-helm-chart/environments/production/db-migrate.yaml
           source_revision="$(yq -er '.release.sourceRevision' "$values")"
           git diff --exit-code "$source_revision" "$GITHUB_SHA" -- packages/db-migrate/src
+          # The merged release authorizes migrations added since the last successful deployment.
+          ids="$(git diff --name-only --diff-filter=A "$BASELINE" "$GITHUB_SHA" -- \
+            ':(glob)packages/db-migrate/src/migrations/[0-9]*.ts' |
+            cut -d/ -f5 | cut -d- -f1 | LC_ALL=C sort | paste -sd, -)"
+          [[ -z "$ids" || "$ids" =~ ^[0-9]{13}(,[0-9]{13})*$ ]]
+          echo "APPROVED_MIGRATIONS=$ids" >> "$GITHUB_ENV"
           echo "Migration runner: $(yq -r '.release.digest' "$values") from $source_revision" >> "$GITHUB_STEP_SUMMARY"
       - name: Promote approved RC images and verify final tags
         if: env.PROMOTE_COMPONENTS != ''
