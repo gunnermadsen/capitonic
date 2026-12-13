@@ -9,16 +9,18 @@ INGESTER_PORT="${INGESTER_LOCAL_PORT:-18098}"
 PROMETHEUS_PORT="${PROMETHEUS_LOCAL_PORT:-19090}"
 GRAFANA_PORT="${GRAFANA_LOCAL_PORT:-13000}"
 
+# Failed migration hooks are retained for diagnosis. Verify the current operation below.
+workload_filter='.items[] | select(.status.phase != "Succeeded") |
+  select(.status.phase != "Failed" or .metadata.labels["app.kubernetes.io/name"] != "db-migrate")'
 workload_pods=()
 while IFS= read -r pod_name; do
   workload_pods+=("pod/$pod_name")
 done < <(kubectl -n "$NAMESPACE" get pods -o json \
-  | jq -r '.items[] | select(.status.phase != "Succeeded") | .metadata.name')
+  | jq -r "$workload_filter | .metadata.name")
 (( ${#workload_pods[@]} > 0 ))
 kubectl -n "$NAMESPACE" wait --for=condition=Ready --timeout=15m "${workload_pods[@]}"
-unhealthy="$(kubectl -n "$NAMESPACE" get pods -o json | jq '[.items[] | select(.status.phase != "Succeeded") | select(any(.status.containerStatuses[]?; .ready != true))] | length')"
+unhealthy="$(kubectl -n "$NAMESPACE" get pods -o json | jq "[$workload_filter | select(any(.status.containerStatuses[]?; .ready != true))] | length")"
 [[ "$unhealthy" == "0" ]]
-kubectl -n "$NAMESPACE" get job db-migrate -o json | jq -e '.status.succeeded == 1 and (.status.failed // 0) == 0' >/dev/null
 
 expected_bot="$(yq -r '.image | sub("-rc\\.[0-9]+$", "")' "$APP_DIRECTORY/capitonic-helm-chart/environments/production/polymarket-bot.yaml")"
 expected_ingester="$(yq -r '.image | sub("-rc\\.[0-9]+$", "")' "$APP_DIRECTORY/capitonic-helm-chart/environments/production/ingester.yaml")"
@@ -31,17 +33,17 @@ done
 [[ "$(kubectl -n "$NAMESPACE" get deployment polymarket-bot -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_bot" ]]
 [[ "$(kubectl -n "$NAMESPACE" get deployment ingester-master -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_ingester" ]]
 [[ "$(kubectl -n "$NAMESPACE" get deployment ingester-worker -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_ingester" ]]
-[[ "$(kubectl -n "$NAMESPACE" get job db-migrate -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_migrate" ]]
 
-latest_committed_migration="$(find "$APP_DIRECTORY/packages/db-migrate/src/migrations" "$APP_DIRECTORY/packages/db-migrate/src/fresh-install" -maxdepth 1 -type f -name '[0-9]*.ts' -exec basename {} \; | cut -d- -f1 | sort -n | tail -n1)"
+# Successful migration hooks are deleted. Check the full ledgers after cleanup.
+source "$APP_DIRECTORY/scripts/production/deploy-selected-components.sh"
+check_migration_ledgers ""
+if [[ -n "${APPROVED_MIGRATIONS:-}" ]]; then
+  digest="$(yq -er '.release.digest' "$APP_DIRECTORY/capitonic-helm-chart/environments/production/db-migrate.yaml")"
+  kubectl -n argocd get application db-migrate -o json | jq '.status.operationState' |
+    migration_hook_succeeded "$(git -C "$APP_DIRECTORY" rev-parse HEAD)" "$digest" "$APPROVED_MIGRATIONS"
+fi
 latest_applied_migration="$(kubectl -n "$NAMESPACE" exec timescaledb-0 -c timescaledb -- \
   psql -U postgres -d polymarket -Atc 'SELECT coalesce(max(timestamp),0) FROM public.migrations')"
-[[ "$latest_applied_migration" == "$latest_committed_migration" ]]
-latest_committed_weather_migration="$(find "$APP_DIRECTORY/packages/db-migrate/src/migrations/weather" -maxdepth 1 -type f -name '[0-9]*.ts' -exec basename {} \; | cut -d- -f1 | sort -n | tail -n1)"
-latest_applied_weather_migration="$(kubectl -n "$NAMESPACE" exec timescaledb-0 -c timescaledb -- \
-  psql -U postgres -d polymarket -Atc 'SELECT coalesce(max(timestamp),0) FROM public.weather_migrations')"
-[[ "$latest_applied_weather_migration" == "$latest_committed_weather_migration" ]]
-
 bot_token="$(kubectl -n "$NAMESPACE" get secret polymarket-bot-auth -o jsonpath='{.data.admin-token}' | base64 -d)"
 [[ "$(kubectl -n "$NAMESPACE" exec deployment/grafana -- printenv POLYMARKET_HTTP_ADMIN_TOKEN)" == "$bot_token" ]]
 ingester_token="$(kubectl -n "$NAMESPACE" get secret ingester-auth -o jsonpath='{.data.admin-token}' | base64 -d)"

@@ -8,7 +8,14 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
+{{- if and (eq .Values.environment "production") .Values.argoMigration }}
+  generateName: {{ $name }}-
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: HookSucceeded
+{{- else }}
   name: {{ $name }}
+{{- end }}
   labels:
     app.kubernetes.io/name: {{ $name }}
     app.kubernetes.io/instance: {{ .Release.Name }}
