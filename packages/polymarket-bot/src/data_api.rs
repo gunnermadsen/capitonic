@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use reqwest::{header::RETRY_AFTER, Client, StatusCode, Url};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,22 @@ use crate::models::{DataApiActivity, DataApiPosition};
 const MAX_RATE_LIMIT_RETRIES: u32 = 4;
 const MAX_RATE_LIMIT_DELAY: Duration = Duration::from_secs(10);
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+pub struct DataApiPage<T> {
+    // Explicit null is allowed; a missing field is a malformed response.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub data: Option<Vec<T>>,
+    pub pagination: DataApiPagination,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DataApiPagination {
+    pub has_more: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub next_cursor: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DataApiClient {
@@ -27,10 +43,10 @@ pub struct PositionsQuery {
     #[serde(default)]
     pub event_ids: Vec<i64>,
     pub size_threshold: Option<Decimal>,
-    pub redeemable: Option<bool>,
-    pub mergeable: Option<bool>,
+    pub status: Option<String>,
+    pub include_archived: Option<bool>,
     pub limit: Option<usize>,
-    pub offset: Option<usize>,
+    pub cursor: Option<String>,
     pub sort_by: Option<String>,
     pub sort_direction: Option<String>,
     pub title: Option<String>,
@@ -40,7 +56,7 @@ pub struct PositionsQuery {
 pub struct ActivityQuery {
     pub user: String,
     pub limit: Option<usize>,
-    pub offset: Option<usize>,
+    pub cursor: Option<String>,
     #[serde(default)]
     pub markets: Vec<String>,
     #[serde(default)]
@@ -67,17 +83,57 @@ impl DataApiClient {
         }
     }
 
-    pub async fn fetch_positions(&self, query: &PositionsQuery) -> Result<Vec<DataApiPosition>> {
-        self.fetch_endpoint("positions", positions_params(query))
-            .await
+    pub async fn fetch_positions(
+        &self,
+        query: &PositionsQuery,
+    ) -> Result<DataApiPage<DataApiPosition>> {
+        let page = self
+            .fetch_endpoint::<serde_json::Value>("v2/positions", positions_params(query))
+            .await?;
+        let data = page
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .map(|raw| {
+                let mut row: DataApiPosition = serde_json::from_value(raw.clone())?;
+                row.upstream_payload = Some(raw);
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DataApiPage {
+            data: Some(data),
+            pagination: page.pagination,
+        })
     }
 
-    pub async fn fetch_activity(&self, query: &ActivityQuery) -> Result<Vec<DataApiActivity>> {
-        self.fetch_endpoint("activity", activity_params(query))
-            .await
+    pub async fn fetch_activity(
+        &self,
+        query: &ActivityQuery,
+    ) -> Result<DataApiPage<DataApiActivity>> {
+        let page = self
+            .fetch_endpoint::<serde_json::Value>("v2/activity", activity_params(query))
+            .await?;
+        let data = page
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .map(|raw| {
+                let mut row: DataApiActivity = serde_json::from_value(raw.clone())?;
+                row.upstream_payload = Some(raw);
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DataApiPage {
+            data: Some(data),
+            pagination: page.pagination,
+        })
     }
 
-    async fn fetch_endpoint<T>(&self, path: &str, params: Vec<(String, String)>) -> Result<T>
+    async fn fetch_endpoint<T>(
+        &self,
+        path: &str,
+        params: Vec<(String, String)>,
+    ) -> Result<DataApiPage<T>>
     where
         T: serde::de::DeserializeOwned,
     {
@@ -101,12 +157,23 @@ impl DataApiClient {
                 self.defer_requests(delay).await;
                 continue;
             }
-            return response
+            let page = response
                 .error_for_status()
                 .with_context(|| format!("Polymarket {path} response was not successful"))?
-                .json::<T>()
+                .json::<DataApiPage<T>>()
                 .await
-                .with_context(|| format!("failed to decode Polymarket {path}"));
+                .with_context(|| format!("failed to decode Polymarket {path}"))?;
+            ensure!(
+                page.pagination.has_more == page.pagination.next_cursor.is_some()
+                    && page
+                        .pagination
+                        .next_cursor
+                        .as_ref()
+                        .is_none_or(|cursor| !cursor.trim().is_empty())
+                    && (page.data.is_some() || !page.pagination.has_more),
+                "Polymarket {path} returned inconsistent pagination"
+            );
+            return Ok(page);
         }
     }
 
@@ -159,13 +226,16 @@ impl ActivityQuery {
 
 fn positions_params(query: &PositionsQuery) -> Vec<(String, String)> {
     let mut params = vec![("user".to_string(), query.user.clone())];
-    push_csv(&mut params, "market", &query.markets);
-    push_csv(&mut params, "eventId", &query.event_ids);
-    push_decimal(&mut params, "sizeThreshold", query.size_threshold);
-    push_bool(&mut params, "redeemable", query.redeemable);
-    push_bool(&mut params, "mergeable", query.mergeable);
+    push_csv(&mut params, "condition", &query.markets);
+    push_csv(&mut params, "event_id", &query.event_ids);
+    if query.size_threshold.is_some() {
+        params.push(("filter_type".to_string(), "TOKENS".to_string()));
+        push_decimal(&mut params, "filter_amount", query.size_threshold);
+    }
+    push_string(&mut params, "status", query.status.as_deref());
+    push_bool(&mut params, "include_archived", query.include_archived);
     push_usize(&mut params, "limit", query.limit);
-    push_usize(&mut params, "offset", query.offset);
+    push_string(&mut params, "cursor", query.cursor.as_deref());
     push_string(&mut params, "sortBy", query.sort_by.as_deref());
     push_string(
         &mut params,
@@ -179,9 +249,9 @@ fn positions_params(query: &PositionsQuery) -> Vec<(String, String)> {
 fn activity_params(query: &ActivityQuery) -> Vec<(String, String)> {
     let mut params = vec![("user".to_string(), query.user.clone())];
     push_usize(&mut params, "limit", query.limit);
-    push_usize(&mut params, "offset", query.offset);
-    push_csv(&mut params, "market", &query.markets);
-    push_csv(&mut params, "eventId", &query.event_ids);
+    push_string(&mut params, "cursor", query.cursor.as_deref());
+    push_csv(&mut params, "condition", &query.markets);
+    push_csv(&mut params, "event_id", &query.event_ids);
     push_csv(&mut params, "type", &query.activity_types);
     push_i64(&mut params, "start", query.start);
     push_i64(&mut params, "end", query.end);
@@ -260,6 +330,27 @@ mod tests {
 
     use super::*;
 
+    const EMPTY_PAGE: &str = r#"{"data":[],"pagination":{"has_more":false,"next_cursor":null}}"#;
+
+    #[test]
+    fn page_requires_data_and_explicit_pagination() {
+        for data in ["[]", "null"] {
+            let body = format!(
+                r#"{{"data":{data},"pagination":{{"has_more":false,"next_cursor":null}}}}"#
+            );
+            let page: DataApiPage<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            assert!(page.data.unwrap_or_default().is_empty());
+        }
+        for body in [
+            r#"[]"#,
+            r#"{"pagination":{"has_more":false,"next_cursor":null}}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":[],"pagination":{"has_more":false}}"#,
+        ] {
+            assert!(serde_json::from_str::<DataApiPage<serde_json::Value>>(body).is_err());
+        }
+    }
+
     #[test]
     fn positions_params_include_only_set_values_and_csv_lists() {
         let mut query = PositionsQuery::for_user("0xabc");
@@ -272,9 +363,10 @@ mod tests {
             positions_params(&query),
             vec![
                 ("user".to_string(), "0xabc".to_string()),
-                ("market".to_string(), "0xmarket1,0xmarket2".to_string()),
-                ("eventId".to_string(), "10,20".to_string()),
-                ("sizeThreshold".to_string(), "0.25".to_string()),
+                ("condition".to_string(), "0xmarket1,0xmarket2".to_string()),
+                ("event_id".to_string(), "10,20".to_string()),
+                ("filter_type".to_string(), "TOKENS".to_string()),
+                ("filter_amount".to_string(), "0.25".to_string()),
                 ("limit".to_string(), "50".to_string()),
             ]
         );
@@ -304,12 +396,12 @@ mod tests {
             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 return (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "0")], "[]").into_response();
             }
-            (StatusCode::OK, "[]").into_response()
+            (StatusCode::OK, EMPTY_PAGE).into_response()
         }
 
         let attempts = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
-            .route("/positions", get(positions))
+            .route("/v2/positions", get(positions))
             .with_state(attempts.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -321,7 +413,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(positions.is_empty());
+        assert!(positions.data.unwrap().is_empty());
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         server.abort();
     }
@@ -329,10 +421,10 @@ mod tests {
     #[tokio::test]
     async fn cloned_clients_share_the_rate_limit_cooldown() {
         async fn positions() -> Response {
-            (StatusCode::OK, "[]").into_response()
+            (StatusCode::OK, EMPTY_PAGE).into_response()
         }
 
-        let app = Router::new().route("/positions", get(positions));
+        let app = Router::new().route("/v2/positions", get(positions));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -347,7 +439,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(positions.is_empty());
+        assert!(positions.data.unwrap().is_empty());
         assert!(started_at.elapsed() >= Duration::from_millis(80));
         server.abort();
     }

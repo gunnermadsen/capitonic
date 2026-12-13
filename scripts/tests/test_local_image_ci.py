@@ -116,9 +116,11 @@ state_file.write_text(json.dumps(state))
                         GIT_AUTHOR_EMAIL="ci-test@example.invalid", GIT_COMMITTER_NAME="CI test",
                         GIT_COMMITTER_EMAIL="ci-test@example.invalid")
         self.git("init", "-q", "-b", "defect/local-ci-test")
-        self.commit()
         for component, version in (("polymarket-bot", "3.2.4"), ("ingester", "1.2.1"), ("db-migrate", "0.2.0")):
-            self.git("tag", "-a", f"ci/{component}/v{version}-test.0", "-m", "fixture version")
+            chart = self.repo / f"capitonic-helm-chart/charts/{component}/Chart.yaml"
+            chart.parent.mkdir(parents=True)
+            chart.write_text(f'appVersion: "v{version}"\n')
+        self.commit()
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, env=self.env,
@@ -228,31 +230,57 @@ state_file.write_text(json.dumps(state))
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("closes this version base", blocked.stderr)
         self.assertEqual(self.count.read_text(), "2")
-        self.git("tag", "-a", "ci/polymarket-bot/v3.2.5-test.0", "-m", "next version")
+        chart = self.repo / "capitonic-helm-chart/charts/polymarket-bot/Chart.yaml"
+        chart.write_text('appVersion: "v3.2.5"\n')
+        self.commit()
         corrected = self.run_ci("polymarket-bot")
         self.assertEqual(corrected.returncode, 0, corrected.stderr)
         self.assertIn("image/polymarket-bot/v3.2.5-local.0", self.tags("polymarket-bot"))
         self.assertEqual(self.count.read_text(), "3")
 
-    def test_version_selection_ignores_unreachable_and_lightweight_tags(self):
-        self.git("tag", "ci/ingester/v99.0.0-test.0")
-        self.git("checkout", "-qb", "feature/unrelated")
-        (self.repo / "unrelated.txt").write_text("other branch")
-        self.commit()
-        self.git("tag", "-a", "ci/ingester/v98.0.0-test.0", "-m", "unrelated")
-        self.git("checkout", "defect/local-ci-test")
-        self.git("tag", "-a", "rc/ingester/v1.10.0-rc.0", "-m", "selected base")
-        self.git("tag", "-a", "ci/ingester/v1.9.0-test.0", "-m", "older base")
+    def test_chart_selects_base_without_bootstrap_tags(self):
+        # Test/RC refs must not override the declared application version.
+        self.git("tag", "-a", "ci/ingester/v99.0.0-test.0", "-m", "semver fixture")
+        self.git("tag", "-a", "rc/ingester/v98.0.0-rc.0", "-m", "semver fixture")
+        selected = subprocess.run(
+            ["bash", "scripts/local-image-ci.sh", "ingester", "--next-version"],
+            cwd=self.repo, env=self.env, text=True, capture_output=True,
+        )
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual(selected.stdout.strip(), "1.2.1-local.0")
+        self.assertEqual(self.count.read_text(), "0")
         result = self.run_ci("ingester")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("image/ingester/v1.10.0-local.0", self.tags("ingester"))
+        self.assertIn("image/ingester/v1.2.1-local.0", self.tags("ingester"))
 
-    def test_missing_version_tag_does_not_build(self):
-        self.git("tag", "-d", "ci/ingester/v1.2.1-test.0")
-        result = self.run_ci("ingester")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("No annotated component version tag", result.stderr)
-        self.assertEqual(self.count.read_text(), "0")
+    def test_missing_or_non_base_chart_version_does_not_build(self):
+        chart = self.repo / "capitonic-helm-chart/charts/ingester/Chart.yaml"
+        for content in ['version: "1.2.1"\n', 'appVersion: "v1.2.1-test.0"\n',
+                        'appVersion: "v1.2.1-local.0"\n']:
+            with self.subTest(content=content):
+                chart.write_text(content)
+                self.commit()
+                result = self.run_ci("ingester")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("appVersion", result.stderr)
+                self.assertEqual(self.count.read_text(), "0")
+                self.assertEqual(self.tags("ingester"), [])
+
+    def test_explicit_version_must_match_chart_and_next_suffix(self):
+        for version in ["1.2.2-local.0", "1.2.1-local.1"]:
+            result = subprocess.run(
+                ["bash", "scripts/local-image-ci.sh", "ingester", version],
+                cwd=self.repo, env=self.env, text=True, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.count.read_text(), "0")
+            self.assertEqual(self.tags("ingester"), [])
+        result = subprocess.run(
+            ["bash", "scripts/local-image-ci.sh", "ingester", "1.2.1-local.0"],
+            cwd=self.repo, env=self.env, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("image/ingester/v1.2.1-local.0", self.tags("ingester"))
 
 
 if __name__ == "__main__":

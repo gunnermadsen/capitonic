@@ -9,7 +9,7 @@ Usage: scripts/local-image-ci.sh <polymarket-bot|ingester|db-migrate> --checks-o
        scripts/local-image-ci.sh <polymarket-bot|ingester|db-migrate> --build
 
 Run local checks on working-tree changes, or check a clean commit and build its production image.
---build selects the next unused local candidate version only for a distinct built image.
+--build uses chart appVersion and selects the next unused local candidate suffix only for a distinct built image.
 Each new image receives one version tag and one image-ID provenance tag on its source commit.
 Unchanged committed image inputs reuse the existing image and Git tag pair.
 --checks-only does not build or tag an image.
@@ -77,25 +77,17 @@ image_inputs_sha256() {
 }
 
 if [[ "$mode" == --build || "$mode" == --next-version ]]; then
-  if [[ -n "$requested_version" ]]; then
-    base_version="${requested_version%-local.*}"
-  else
-    base_version="$(
-    while IFS= read -r tag; do
-      version="${tag##*/}"
-      [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(test|rc|local)\.(0|[1-9][0-9]*)$ ]] || continue
-      [[ "$(git cat-file -t "refs/tags/$tag")" == tag ]] || continue
-      git merge-base --is-ancestor "refs/tags/$tag" HEAD || continue
-      version="${version#v}"
-      printf '%s\n' "${version%%-*}"
-    done < <(git tag --list "ci/$component/v*-test.*" "rc/$component/v*-rc.*" "image/$component/v*-local.*") |
-      python3 -c 'import sys; versions=[tuple(map(int,line.strip().split("."))) for line in sys.stdin]; print(".".join(map(str,max(versions))) if versions else "")'
-  )"
-  fi
-  [[ -n "$base_version" ]] || {
-    echo "No annotated component version tag reachable from HEAD for $component." >&2
-    exit 67
+  chart="capitonic-helm-chart/charts/$component/Chart.yaml"
+  app_version="$(python3 -c 'import sys; print(next(line.split(":",1)[1].strip().strip(chr(34)).strip(chr(39)) for line in open(sys.argv[1]) if line.startswith("appVersion:")))' "$chart")" || {
+    echo "Cannot read chart appVersion for $component." >&2; exit 67;
   }
+  [[ "$app_version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+    echo "Chart appVersion must be base-only vX.Y.Z for $component: $app_version" >&2; exit 67;
+  }
+  base_version="${app_version#v}"
+  if [[ -n "$requested_version" && "${requested_version%-local.*}" != "$base_version" ]]; then
+    echo "Requested version base disagrees with chart appVersion $app_version." >&2; exit 67;
+  fi
   if git rev-parse --verify origin/production >/dev/null 2>&1; then
     production_values="$(git show "origin/production:capitonic-helm-chart/environments/production/$component.yaml")" || exit 67
     promoted_version="$(yq -r '.release.version' - <<< "$production_values")"
@@ -104,7 +96,7 @@ if [[ "$mode" == --build || "$mode" == --next-version ]]; then
     [[ "$promoted_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$promoted_source" =~ ^[0-9a-f]{40}$ ]] || exit 67
     if python3 -c 'import sys; sys.exit(0 if tuple(map(int,sys.argv[1].split("."))) <= tuple(map(int,sys.argv[2].lstrip("v").split("."))) else 1)' "$base_version" "$promoted_version" &&
        [[ "$(image_inputs_sha256 HEAD)" != "$(image_inputs_sha256 "$promoted_source")" ]]; then
-      echo "Production $promoted_version closes this version base; select a newer SemVer base with a component Git tag before building changed inputs." >&2
+      echo "Production $promoted_version closes this version base; bump chart appVersion before building changed inputs." >&2
       exit 67
     fi
   fi
