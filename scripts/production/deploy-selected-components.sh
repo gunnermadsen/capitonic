@@ -183,6 +183,17 @@ deploy_selected_components() {
   if [[ "$has_applications" == true ]]; then
     scripts/production/reconcile-application-charts.sh --preflight-only || return $?
   fi
+  if [[ "$has_applications" == true ]]; then
+    # Keep the same pre-rollout evidence for forward and rollback verification.
+    local -x INGESTER_PROFILE_BASELINE="$snapshot/ingester-profiles.json"
+    kubectl -n "$NAMESPACE" exec timescaledb-0 -c timescaledb -- psql -X -U postgres -d polymarket -Atc "
+      SELECT coalesce(json_object_agg(strategy_key, json_build_object(
+        'degraded', observed_state='degraded' AND health_status='degraded',
+        'generation', desired_generation, 'error', last_error_code,
+        'had_watermark', source_watermark IS NOT NULL)), '{}'::json)
+      FROM ingester.profiles WHERE desired_state='running'" > "$INGESTER_PROFILE_BASELINE" || return 70
+    jq -e 'type == "object"' "$INGESTER_PROFILE_BASELINE" >/dev/null || return 70
+  fi
   echo "Preflight passed; deploying only: $DEPLOY_COMPONENTS; rollback snapshot: $snapshot"
   if [[ ",$DEPLOY_COMPONENTS," == *,polymarket-bot,* || ",$DEPLOY_COMPONENTS," == *,ingester,* || ",$DEPLOY_COMPONENTS," == *,db-migrate,* ]]; then
     scripts/production/refresh-ecr-pull-secret.sh || return $?
