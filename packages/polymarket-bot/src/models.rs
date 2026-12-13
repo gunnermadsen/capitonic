@@ -131,23 +131,39 @@ pub enum FillSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataApiPosition {
-    #[serde(default)]
+    #[serde(default, alias = "proxy_wallet")]
     pub proxy_wallet: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "token_id")]
     pub asset: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "condition_id")]
     pub condition_id: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal",
+        alias = "current_size"
+    )]
     pub size: Option<Decimal>,
-    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal",
+        alias = "avg_price"
+    )]
     pub avg_price: Option<Decimal>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub initial_value: Option<Decimal>,
-    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal",
+        alias = "current_value"
+    )]
     pub current_value: Option<Decimal>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub cash_pnl: Option<Decimal>,
-    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal",
+        alias = "percent_pnl"
+    )]
     pub percent_pnl: Option<Decimal>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub total_bought: Option<Decimal>,
@@ -155,7 +171,11 @@ pub struct DataApiPosition {
     pub realized_pnl: Option<Decimal>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub percent_realized_pnl: Option<Decimal>,
-    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal",
+        alias = "current_price"
+    )]
     pub cur_price: Option<Decimal>,
     #[serde(default)]
     pub redeemable: Option<bool>,
@@ -183,28 +203,34 @@ pub struct DataApiPosition {
     pub negative_risk: Option<bool>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub upstream_payload: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataApiActivity {
-    #[serde(default)]
+    #[serde(default, alias = "proxy_wallet")]
     pub proxy_wallet: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_i64")]
     pub timestamp: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "condition_id")]
     pub condition_id: Option<String>,
     #[serde(default, rename = "type")]
     pub activity_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub size: Option<Decimal>,
-    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal",
+        alias = "usdc_size"
+    )]
     pub usdc_size: Option<Decimal>,
-    #[serde(default)]
+    #[serde(default, alias = "transaction_hash")]
     pub transaction_hash: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub price: Option<Decimal>,
-    #[serde(default)]
+    #[serde(default, alias = "token_id")]
     pub asset: Option<String>,
     #[serde(default)]
     pub side: Option<String>,
@@ -232,6 +258,8 @@ pub struct DataApiActivity {
     pub profile_image_optimized: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub upstream_payload: Option<serde_json::Value>,
 }
 
 fn deserialize_optional_decimal<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>

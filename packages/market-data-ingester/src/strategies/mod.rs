@@ -314,6 +314,10 @@ pub fn registry() -> Result<StrategyRegistry, StrategyFactoryError> {
                 .map_err(|error| StrategyFactoryError::Construction(error.to_string()))?,
         ),
         Arc::new(
+            drains::VerifiedRowsDrain::new(drains::VerifiedRowKind::AccountPositions)
+                .map_err(|error| StrategyFactoryError::Construction(error.to_string()))?,
+        ),
+        Arc::new(
             drains::VerifiedRowsDrain::new(drains::VerifiedRowKind::StrategyDecisions)
                 .map_err(|error| StrategyFactoryError::Construction(error.to_string()))?,
         ),
@@ -430,6 +434,7 @@ mod tests {
                 "pmdata_chainlink_btcusd_reference_price",
                 "pmdata_chainlink_btcusd_twap",
                 "polygon_chainlink_btcusd_oracle_rounds",
+                "polymarket_account_position_snapshots",
                 "polymarket_btc_capacity_execution_snapshots",
                 "polymarket_btc_feature_snapshots",
                 "polymarket_btc_five_minute_contract_payload",
