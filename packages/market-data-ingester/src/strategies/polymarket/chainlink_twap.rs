@@ -34,7 +34,8 @@ use crate::{
 const STRATEGY_KEY: IngesterStrategyKey = IngesterStrategyKey::PolymarketChainlinkBtcusdTwap;
 const CONFIG_SCHEMA_VERSION: i32 = 1;
 const CHECKPOINT_SCHEMA_VERSION: i32 = 1;
-const DEFAULT_WEBSOCKET_URL: &str = "wss://ws-live-data.polymarket.com";
+const DEFAULT_WEBSOCKET_URL: &str = "wss://ws-live-v2.polymarket.com/ws";
+const LEGACY_WEBSOCKET_URL: &str = "wss://ws-live-data.polymarket.com";
 const SYMBOL: &str = "btc/usd";
 const PRODUCT_REFERENCE: &str = "polymarket_rtds_chainlink_reference_price";
 const REFERENCE_RESUBSCRIBE_GRACE: Duration = Duration::from_secs(10);
@@ -109,15 +110,18 @@ impl Default for PolymarketChainlinkBtcusdTwapConfig {
 
 impl PolymarketChainlinkBtcusdTwapConfig {
     fn from_value(value: &Value) -> Result<Self, StrategyFactoryError> {
-        let config = serde_json::from_value::<Self>(value.clone()).map_err(|error| {
+        let mut config = serde_json::from_value::<Self>(value.clone()).map_err(|error| {
             StrategyFactoryError::InvalidConfiguration(format!(
                 "invalid Polymarket Chainlink TWAP config: {error}"
             ))
         })?;
         let invalid = |message: &str| StrategyFactoryError::InvalidConfiguration(message.into());
+        if config.websocket_url == LEGACY_WEBSOCKET_URL {
+            config.websocket_url = DEFAULT_WEBSOCKET_URL.to_owned();
+        }
         if config.websocket_url != DEFAULT_WEBSOCKET_URL {
             return Err(invalid(
-                "websocket_url must be the official Polymarket RTDS endpoint",
+                "websocket_url must be the official Polymarket PolyBolt endpoint",
             ));
         }
         if config.symbol != SYMBOL {
@@ -411,23 +415,15 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
         .map_err(|error| source("polymarket_rtds_connect_failed", error.to_string()))?
         .0;
         let (mut sink, mut stream) = websocket.split();
-        let subscription = json!({
-            "action": "subscribe",
-            "subscriptions": [
-                {"topic": TOPIC_REFERENCE, "type": "update", "filters": "{\"symbol\":\"btc/usd\"}"},
-                {"topic": TOPIC_THIRTY, "type": "update", "filters": "{\"symbol\":\"btc/usd\"}"},
-                {"topic": TOPIC_SIXTY, "type": "update", "filters": "{\"symbol\":\"btc/usd\"}"}
-            ]
-        })
-        .to_string();
         send_message(
             &mut sink,
-            Message::Text(subscription.into()),
+            polybolt_authentication()?,
             self.config.write_timeout_ms,
         )
         .await?;
-        crate::streaming::set_source_connection_ready(PRODUCT_REFERENCE, true);
-        crate::streaming::set_source_connection_ready(STRATEGY_KEY.as_str(), true);
+        let mut authenticated = false;
+        let mut subscribed = [false; 2];
+        let mut sequences = [None::<u64>; 2];
 
         let (events_tx, mut events_rx) = mpsc::channel(EVENT_BUFFER);
         let (commands_tx, mut commands_rx) = mpsc::channel(COMMAND_BUFFER);
@@ -439,7 +435,7 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let message = tokio::select! {
-                    _ = ticker.tick() => Message::Text("PING".into()),
+                    _ = ticker.tick() => Message::Text(r#"{"op":"ping"}"#.into()),
                     command = commands_rx.recv() => match command { Some(command) => command, None => return },
                 };
                 if let Err(error) = send_message(&mut sink, message, write_timeout).await {
@@ -518,11 +514,7 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
         let _workers = SessionWorkers(vec![reader, writer]);
 
         let connected_at = Instant::now();
-        let mut thirty_seen_at = checkpoint
-            .thirty_source_timestamp_ms
-            .map(|_| Instant::now());
-        let mut sixty_seen_at = checkpoint.sixty_source_timestamp_ms.map(|_| Instant::now());
-        let mut thirty_stale = false;
+        let mut sixty_seen_at = None;
         let mut sixty_stale = false;
         let mut reference_seen_at = None;
         let mut reference_recovery_started_at = None;
@@ -538,19 +530,21 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
                     let now = Instant::now();
                     let initial = Duration::from_millis(self.config.initial_stream_timeout_ms);
                     let stale = Duration::from_millis(self.config.stream_stale_timeout_ms);
-                    for (seen_at, was_stale, window_seconds, reason) in [
-                        (thirty_seen_at, &mut thirty_stale, 30, "polymarket_rtds_thirty_stale"),
-                        (sixty_seen_at, &mut sixty_stale, 60, "polymarket_rtds_sixty_stale"),
-                    ] {
-                        let is_stale = seen_at.map_or(now.duration_since(connected_at) > initial, |last| now.duration_since(last) > stale);
-                        if is_stale != *was_stale {
-                            *was_stale = is_stale;
-                            if is_stale {
-                                crate::streaming::observe_source_stale_transition(STRATEGY_KEY.as_str(), reason);
-                                warn!(strategy = %STRATEGY_KEY, window_seconds, error_code = reason, "TWAP stream is stale");
-                            } else {
-                                tracing::info!(strategy = %STRATEGY_KEY, window_seconds, "TWAP stream recovered");
-                            }
+                    if !subscribed.iter().all(|ready| *ready) {
+                        if now.duration_since(connected_at) > initial {
+                            return Err(source("polybolt_timeout", "Subscription timed out"));
+                        }
+                        continue;
+                    }
+                    let is_stale = sixty_seen_at.map_or(now.duration_since(connected_at) > initial, |last| now.duration_since(last) > stale);
+                    if is_stale != sixty_stale {
+                        sixty_stale = is_stale;
+                        if is_stale {
+                            let reason = "polymarket_rtds_sixty_stale";
+                            crate::streaming::observe_source_stale_transition(STRATEGY_KEY.as_str(), reason);
+                            warn!(strategy = %STRATEGY_KEY, window_seconds = 60, error_code = reason, "TWAP stream is stale");
+                        } else {
+                            tracing::info!(strategy = %STRATEGY_KEY, window_seconds = 60, "TWAP stream recovered");
                         }
                     }
                     match reference_recovery_action(
@@ -564,15 +558,7 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
                         }
                         ReferenceRecoveryAction::Resubscribe => {
                             crate::streaming::observe_source_stale_transition(PRODUCT_REFERENCE, "topic_stale");
-                            let subscription = json!({
-                                "action": "subscribe",
-                                "subscriptions": [
-                                    {"topic": TOPIC_REFERENCE, "type": "update", "filters": "{\"symbol\":\"btc/usd\"}"},
-                                    {"topic": TOPIC_THIRTY, "type": "update", "filters": "{\"symbol\":\"btc/usd\"}"},
-                                    {"topic": TOPIC_SIXTY, "type": "update", "filters": "{\"symbol\":\"btc/usd\"}"}
-                                ]
-                            }).to_string();
-                            commands_tx.try_send(Message::Text(subscription.into())).map_err(|_| {
+                            commands_tx.try_send(polybolt_subscription()).map_err(|_| {
                                 source("polymarket_rtds_resubscribe_failed", "RTDS Chainlink topic resubscription could not be queued")
                             })?;
                             reference_recovery_started_at = Some(now);
@@ -587,6 +573,57 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
                 }
                 event = events_rx.recv() => match event {
                     Some(IoEvent::Frame { bytes, received_at }) => {
+                        let frame: Value = serde_json::from_slice(&bytes)
+                            .map_err(integrity_err("polybolt_decode"))?;
+                        match frame["op"].as_str() {
+                            Some("authed") if !authenticated => {
+                                authenticated = true;
+                                commands_tx.try_send(polybolt_subscription())
+                                    .map_err(|_| source("polybolt_subscribe", "Queue unavailable"))?;
+                                continue;
+                            }
+                            Some("pong") => continue,
+                            Some("error") => {
+                                let reason = match frame["code"].as_str() {
+                                    Some("auth_invalid") => "auth_invalid",
+                                    Some("auth_required") => "auth_required",
+                                    Some("chainlink_key_required") => "chainlink_key_required",
+                                    Some("auth_unavailable") => "auth_unavailable",
+                                    Some("bad_filter") => "bad_filter",
+                                    _ => "Provider rejected request",
+                                };
+                                return Err(source("polybolt_rejected", reason));
+                            }
+                            Some("subscribed") | None if authenticated => {}
+                            _ => return Err(source("polybolt_control", "Unexpected response")),
+                        }
+                        let (index, product) = match frame["channel"].as_str() {
+                            Some("price.crypto") => (0, PRODUCT_REFERENCE),
+                            Some("price.crypto.twap") => (1, STRATEGY_KEY.as_str()),
+                            _ => return Err(source("polybolt_channel", "Unexpected channel")),
+                        };
+                        if frame["op"] == "subscribed" {
+                            if frame["provider"] != "chainlink" {
+                                return Err(source("polybolt_provider", "Expected Chainlink"));
+                            }
+                            subscribed[index] = true;
+                            crate::streaming::set_source_connection_ready(product, true);
+                            continue;
+                        }
+                        let seq = frame["seq"].as_u64()
+                            .ok_or_else(|| source("polybolt_sequence", "Missing sequence"))?;
+                        if !subscribed[index]
+                            || frame.get("dropped").is_some_and(|v| v.as_u64() != Some(0))
+                            || sequences[index].is_some_and(|n| n.checked_add(1) != Some(seq))
+                            || (frame["snapshot"] == true) != sequences[index].is_none()
+                        {
+                            return Err(source("polybolt_sequence_gap", "Channel discontinuity"));
+                        }
+                        sequences[index] = Some(seq);
+                        if frame["snapshot"] == true {
+                            continue;
+                        }
+                        let bytes = polybolt_to_rtds(&frame)?;
                         if let Some(observation) = decode_reference_observation(&bytes, received_at)? {
                             reference_sequence = reference_sequence.saturating_add(1);
                             self.persist_reference(&observation, connection_id, reference_sequence).await?;
@@ -623,8 +660,7 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
                         ).await;
                         crate::streaming::observe_source_event(STRATEGY_KEY.as_str(), observation.received_at);
                         self.persist_observation(checkpoint, &observation).await?;
-                        if observation.window_seconds == 30 { thirty_seen_at = Some(Instant::now()); }
-                        else { sixty_seen_at = Some(Instant::now()); }
+                        sixty_seen_at = Some(Instant::now());
                     }
                     Some(IoEvent::Failed(error)) => return Err(error),
                     None => return Err(source("polymarket_rtds_workers_stopped", "RTDS websocket workers stopped")),
@@ -732,45 +768,37 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
                 })?;
         }
         let mut next = checkpoint.clone();
-        if observation.window_seconds == 30 {
-            next.thirty_source_timestamp_ms = Some(observation.source_timestamp.timestamp_millis());
-        } else {
-            next.sixty_source_timestamp_ms = Some(observation.source_timestamp.timestamp_millis());
-        }
-        if next.thirty_source_timestamp_ms.is_some() && next.sixty_source_timestamp_ms.is_some() {
-            let source_watermark_ms = next
-                .thirty_source_timestamp_ms
-                .unwrap()
-                .min(next.sixty_source_timestamp_ms.unwrap());
-            let source_watermark =
-                timestamp_ms(source_watermark_ms, "polymarket_twap_checkpoint_time")?;
-            let advanced = self
-                .profiles
-                .record_progress_in(
-                    &mut transaction,
-                    STRATEGY_KEY,
-                    &self.lease_owner,
-                    self.lease_token,
-                    self.profile_generation,
-                    &StrategyProgress {
-                        verified_record_count: 1,
-                        checkpoint_schema_version: CHECKPOINT_SCHEMA_VERSION,
-                        checkpoint: serde_json::to_value(&next)
-                            .map_err(integrity_err("polymarket_twap_checkpoint_encode"))?,
-                        last_source_event_at: Some(observation.source_timestamp),
-                        last_provider_available_at: Some(observation.published_at),
-                        source_watermark: Some(source_watermark),
-                        availability_watermark: Some(observation.received_at),
-                    },
-                )
-                .await
-                .map_err(db("polymarket_twap_progress"))?;
-            if !advanced {
-                return Err(lease_lost("committing TWAP progress"));
-            }
-        } else {
-            self.lock_lease(&mut transaction, "persisting the first TWAP dimension")
-                .await?;
+        // Keep the historical 30s checkpoint, but only the 60s feed is still published.
+        let source_watermark_ms = observation
+            .source_timestamp
+            .timestamp_millis()
+            .max(next.sixty_source_timestamp_ms.unwrap_or_default());
+        next.sixty_source_timestamp_ms = Some(source_watermark_ms);
+        let source_watermark =
+            timestamp_ms(source_watermark_ms, "polymarket_twap_checkpoint_time")?;
+        let advanced = self
+            .profiles
+            .record_progress_in(
+                &mut transaction,
+                STRATEGY_KEY,
+                &self.lease_owner,
+                self.lease_token,
+                self.profile_generation,
+                &StrategyProgress {
+                    verified_record_count: 1,
+                    checkpoint_schema_version: CHECKPOINT_SCHEMA_VERSION,
+                    checkpoint: serde_json::to_value(&next)
+                        .map_err(integrity_err("polymarket_twap_checkpoint_encode"))?,
+                    last_source_event_at: Some(observation.source_timestamp),
+                    last_provider_available_at: Some(observation.published_at),
+                    source_watermark: Some(source_watermark),
+                    availability_watermark: Some(observation.received_at),
+                },
+            )
+            .await
+            .map_err(db("polymarket_twap_progress"))?;
+        if !advanced {
+            return Err(lease_lost("committing TWAP progress"));
         }
         transaction
             .commit()
@@ -1091,6 +1119,83 @@ impl PolymarketChainlinkBtcusdTwapStrategy {
     }
 }
 
+fn polybolt_authentication() -> Result<Message, StrategyError> {
+    let required = |key: &'static str| {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| source("polybolt_credentials_missing", key))
+    };
+    Ok(Message::Text(
+        json!({
+            "op": "auth",
+            "auth": {
+                "apiKey": required("POLYMARKET_CLOB_API_KEY")?,
+                "secret": required("POLYMARKET_CLOB_SECRET")?,
+                "passphrase": required("POLYMARKET_CLOB_PASSPHRASE")?
+            },
+            "chainlink_api_key": required("MARKET_DATA_INGESTER_CHAINLINK_DATA_STREAMS_API_KEY")?
+        })
+        .to_string()
+        .into(),
+    ))
+}
+
+fn polybolt_subscription() -> Message {
+    Message::Text(json!({
+        "op": "subscribe",
+        "subscriptions": [
+            {"channel":"price.crypto","filter":{"symbol":"btcusd","provider":"chainlink"}},
+            {"channel":"price.crypto.twap","filter":{"symbol":"btcusd","provider":"chainlink","window_seconds":60}}
+        ]
+    }).to_string().into())
+}
+
+fn polybolt_to_rtds(frame: &Value) -> Result<Vec<u8>, StrategyError> {
+    let payload = &frame["payload"];
+    let invalid = || integrity("polybolt_payload", "Invalid Chainlink payload");
+    if frame["v"] != 1 || payload["symbol"] != "btcusd" || payload["source"] != "chainlink" {
+        return Err(invalid());
+    }
+    let exact = payload["full_accuracy_value"]
+        .as_str()
+        .ok_or_else(invalid)?;
+    let (topic, translated) = match frame["channel"].as_str() {
+        Some("price.crypto") => (
+            TOPIC_REFERENCE,
+            json!({
+                "symbol": SYMBOL, "value": exact, "timestamp": payload["timestamp"]
+            }),
+        ),
+        Some("price.crypto.twap") if payload["window_seconds"] == 60 => {
+            // The RTDS decoder and storage constraint require the exact E18 integer.
+            let price = Decimal::from_str_exact(exact)
+                .map_err(|_| invalid())?
+                .normalize();
+            if price <= Decimal::ZERO || price.scale() > 18 {
+                return Err(invalid());
+            }
+            let e18 = price
+                .mantissa()
+                .checked_mul(10_i128.pow(18 - price.scale()))
+                .filter(|v| *v <= Decimal::MAX.mantissa())
+                .ok_or_else(invalid)?;
+            (
+                TOPIC_SIXTY,
+                json!({
+                    "symbol": SYMBOL, "window_s": 60, "value": payload["value"],
+                    "full_accuracy_value": e18.to_string(), "timestamp": payload["timestamp"]
+                }),
+            )
+        }
+        _ => return Err(invalid()),
+    };
+    serde_json::to_vec(&json!({
+        "topic":topic, "type":"update","timestamp":frame["ts"], "payload":translated
+    }))
+    .map_err(integrity_err("polybolt_translate"))
+}
+
 fn decode_reference_observation(
     bytes: &[u8],
     received_at: DateTime<Utc>,
@@ -1380,21 +1485,16 @@ fn cursor(observation: &TwapObservation) -> String {
         observation.source_timestamp.timestamp_millis()
     )
 }
-// Bound uncertainty from the earliest persisted TWAP frontier, never session start.
+// Bound uncertainty from the persisted 60s TWAP frontier, never session start.
 // This is a source-time uncertainty interval, not measured transport downtime.
 fn transport_gap_start(
     checkpoint: &TwapCheckpoint,
     detected_at: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    [
-        checkpoint.thirty_source_timestamp_ms,
-        checkpoint.sixty_source_timestamp_ms,
-    ]
-    .into_iter()
-    .flatten()
-    .min()
-    .and_then(DateTime::<Utc>::from_timestamp_millis)
-    .filter(|started| *started < detected_at)
+    checkpoint
+        .sixty_source_timestamp_ms
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .filter(|started| *started < detected_at)
 }
 
 fn checkpoint_cursor(checkpoint: &TwapCheckpoint) -> Option<String> {
@@ -1566,7 +1666,7 @@ mod tests {
         let detected = Utc.timestamp_millis_opt(10_000).unwrap();
         assert!(transport_gap_start(&TwapCheckpoint::default(), detected).is_none());
         let checkpoint = TwapCheckpoint {
-            thirty_source_timestamp_ms: Some(9_000),
+            thirty_source_timestamp_ms: Some(1_000),
             sixty_source_timestamp_ms: Some(8_000),
         };
         assert_eq!(
@@ -1576,10 +1676,39 @@ mod tests {
             8_000
         );
         let checkpoint = TwapCheckpoint {
-            thirty_source_timestamp_ms: Some(10_000),
+            thirty_source_timestamp_ms: Some(1_000),
             sixty_source_timestamp_ms: None,
         };
         assert!(transport_gap_start(&checkpoint, detected).is_none());
+    }
+
+    #[test]
+    fn polybolt_preserves_chainlink_prices_and_rejects_other_feeds() {
+        let config = PolymarketChainlinkBtcusdTwapConfig::from_value(
+            &json!({"websocket_url": LEGACY_WEBSOCKET_URL}),
+        )
+        .unwrap();
+        assert_eq!(config.websocket_url, DEFAULT_WEBSOCKET_URL);
+        let received = Utc.timestamp_millis_opt(1_785_178_800_500).unwrap();
+        let mut frame = json!({"channel":"price.crypto","v":1,"ts":1_785_178_800_123_i64,
+            "payload":{"symbol":"btcusd","source":"chainlink","value":65000.5,
+            "full_accuracy_value":"65000.500000000000000001","timestamp":1_785_178_800_000_i64}});
+        let reference = decode_reference_observation(&polybolt_to_rtds(&frame).unwrap(), received)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reference.price, Decimal::new(650005, 1));
+        frame["channel"] = json!("price.crypto.twap");
+        frame["payload"]["window_seconds"] = json!(60);
+        let twap = decode_observation(&polybolt_to_rtds(&frame).unwrap(), received)
+            .unwrap()
+            .unwrap();
+        assert_eq!(twap.full_accuracy_value, "65000500000000000000001");
+        assert_eq!(twap.window_seconds, 60);
+        frame["payload"]["window_seconds"] = json!(30);
+        assert!(polybolt_to_rtds(&frame).is_err());
+        frame["payload"]["window_seconds"] = json!(60);
+        frame["payload"]["source"] = json!("pyth");
+        assert!(polybolt_to_rtds(&frame).is_err());
     }
 
     #[test]

@@ -71,6 +71,10 @@ spec:
             - {name: INGESTER_WORKER_REALTIME_SLOT_LIMIT, value: "1"}
             - {name: INGESTER_IMAGE_DIGEST, value: {{ .Values.imageDigest | quote }}}
             - {name: INGESTER_GIT_REVISION, value: {{ .Values.gitRevision | quote }}}
+            {{- $clobSecret := ternary "ingester-provider-auth" "polymarket-live-auth" (eq .Values.environment "production") }}
+            {{- range $key := list "POLYMARKET_CLOB_API_KEY" "POLYMARKET_CLOB_SECRET" "POLYMARKET_CLOB_PASSPHRASE" }}
+            - {name: {{ $key }}, valueFrom: {secretKeyRef: {name: {{ $clobSecret }}, key: {{ $key }}}}}
+            {{- end }}
             - {name: MARKET_DATA_INGESTER_CHAINLINK_DATA_STREAMS_API_KEY, valueFrom: {secretKeyRef: {name: ingester-provider-auth, key: POLYMARKET_CHAINLINK_DATA_STREAMS_API_KEY}}}
             - {name: MARKET_DATA_INGESTER_CHAINLINK_DATA_STREAMS_API_SECRET, valueFrom: {secretKeyRef: {name: ingester-provider-auth, key: POLYMARKET_CHAINLINK_DATA_STREAMS_API_SECRET}}}
             - {name: MARKET_DATA_INGESTER_CHAINLINK_DATA_STREAMS_CANDLESTICK_API_KEY, valueFrom: {secretKeyRef: {name: ingester-provider-auth, key: POLYMARKET_CHAINLINK_DATA_STREAMS_CANDLESTICK_API_KEY}}}
