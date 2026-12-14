@@ -5,17 +5,17 @@ drainS3:
   bucket: capitonic
   region: eu-west-1
   prefix: ""
-image: 192200846560.dkr.ecr.eu-west-1.amazonaws.com/capitonic/ingester:v1.3.6-rc.0
+image: 192200846560.dkr.ecr.eu-west-1.amazonaws.com/capitonic/ingester:v1.3.7-rc.0
 imagePullPolicy: IfNotPresent
 imagePullSecrets:
   - name: ecr-registry
-imageDigest: sha256:66f76133fe4803bc7e7fb9927109d0cc5869890b963e91793593d580a556751b
-gitRevision: dada80b01c8f371d306086a939690ec374fee480
+imageDigest: sha256:d58f1b66314fb18f56521fc3b62f1e309b283792e074d3e742abd63fe443d555
+gitRevision: d7a26cf8576923e31f861d0cb89c0308f64a784d
 deploymentId: capitonic-k3s-production
 release:
-  version: v1.3.6-rc.0
-  digest: sha256:66f76133fe4803bc7e7fb9927109d0cc5869890b963e91793593d580a556751b
-  sourceRevision: dada80b01c8f371d306086a939690ec374fee480
+  version: v1.3.7-rc.0
+  digest: sha256:d58f1b66314fb18f56521fc3b62f1e309b283792e074d3e742abd63fe443d555
+  sourceRevision: d7a26cf8576923e31f861d0cb89c0308f64a784d
 workerScaling:
   enabled: true
   minReplicas: 5
