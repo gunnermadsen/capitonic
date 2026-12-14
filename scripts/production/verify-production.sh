@@ -9,16 +9,18 @@ INGESTER_PORT="${INGESTER_LOCAL_PORT:-18098}"
 PROMETHEUS_PORT="${PROMETHEUS_LOCAL_PORT:-19090}"
 GRAFANA_PORT="${GRAFANA_LOCAL_PORT:-13000}"
 
+# Failed migration hooks are retained for diagnosis. Verify the current operation below.
+workload_filter='.items[] | select(.status.phase != "Succeeded") |
+  select(.status.phase != "Failed" or .metadata.labels["app.kubernetes.io/name"] != "db-migrate")'
 workload_pods=()
 while IFS= read -r pod_name; do
   workload_pods+=("pod/$pod_name")
 done < <(kubectl -n "$NAMESPACE" get pods -o json \
-  | jq -r '.items[] | select(.status.phase != "Succeeded") | .metadata.name')
+  | jq -r "$workload_filter | .metadata.name")
 (( ${#workload_pods[@]} > 0 ))
 kubectl -n "$NAMESPACE" wait --for=condition=Ready --timeout=15m "${workload_pods[@]}"
-unhealthy="$(kubectl -n "$NAMESPACE" get pods -o json | jq '[.items[] | select(.status.phase != "Succeeded") | select(any(.status.containerStatuses[]?; .ready != true))] | length')"
+unhealthy="$(kubectl -n "$NAMESPACE" get pods -o json | jq "[$workload_filter | select(any(.status.containerStatuses[]?; .ready != true))] | length")"
 [[ "$unhealthy" == "0" ]]
-kubectl -n "$NAMESPACE" get job db-migrate -o json | jq -e '.status.succeeded == 1 and (.status.failed // 0) == 0' >/dev/null
 
 expected_bot="$(yq -r '.image | sub("-rc\\.[0-9]+$", "")' "$APP_DIRECTORY/capitonic-helm-chart/environments/production/polymarket-bot.yaml")"
 expected_ingester="$(yq -r '.image | sub("-rc\\.[0-9]+$", "")' "$APP_DIRECTORY/capitonic-helm-chart/environments/production/ingester.yaml")"
@@ -31,17 +33,18 @@ done
 [[ "$(kubectl -n "$NAMESPACE" get deployment polymarket-bot -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_bot" ]]
 [[ "$(kubectl -n "$NAMESPACE" get deployment ingester-master -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_ingester" ]]
 [[ "$(kubectl -n "$NAMESPACE" get deployment ingester-worker -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_ingester" ]]
-[[ "$(kubectl -n "$NAMESPACE" get job db-migrate -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$expected_migrate" ]]
 
-latest_committed_migration="$(find "$APP_DIRECTORY/packages/db-migrate/src/migrations" "$APP_DIRECTORY/packages/db-migrate/src/fresh-install" -maxdepth 1 -type f -name '[0-9]*.ts' -exec basename {} \; | cut -d- -f1 | sort -n | tail -n1)"
+# Successful migration hooks are deleted. Check the full ledgers after cleanup.
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+source "$script_dir/deploy-selected-components.sh"
+check_migration_ledgers ""
+if [[ -n "${APPROVED_MIGRATIONS:-}" ]]; then
+  digest="$(yq -er '.release.digest' "$APP_DIRECTORY/capitonic-helm-chart/environments/production/db-migrate.yaml")"
+  kubectl -n argocd get application db-migrate -o json | jq '.status.operationState' |
+    migration_hook_succeeded "$(git -C "$script_dir" rev-parse HEAD)" "$digest" "$APPROVED_MIGRATIONS"
+fi
 latest_applied_migration="$(kubectl -n "$NAMESPACE" exec timescaledb-0 -c timescaledb -- \
   psql -U postgres -d polymarket -Atc 'SELECT coalesce(max(timestamp),0) FROM public.migrations')"
-[[ "$latest_applied_migration" == "$latest_committed_migration" ]]
-latest_committed_weather_migration="$(find "$APP_DIRECTORY/packages/db-migrate/src/migrations/weather" -maxdepth 1 -type f -name '[0-9]*.ts' -exec basename {} \; | cut -d- -f1 | sort -n | tail -n1)"
-latest_applied_weather_migration="$(kubectl -n "$NAMESPACE" exec timescaledb-0 -c timescaledb -- \
-  psql -U postgres -d polymarket -Atc 'SELECT coalesce(max(timestamp),0) FROM public.weather_migrations')"
-[[ "$latest_applied_weather_migration" == "$latest_committed_weather_migration" ]]
-
 bot_token="$(kubectl -n "$NAMESPACE" get secret polymarket-bot-auth -o jsonpath='{.data.admin-token}' | base64 -d)"
 [[ "$(kubectl -n "$NAMESPACE" exec deployment/grafana -- printenv POLYMARKET_HTTP_ADMIN_TOKEN)" == "$bot_token" ]]
 ingester_token="$(kubectl -n "$NAMESPACE" get secret ingester-auth -o jsonpath='{.data.admin-token}' | base64 -d)"
@@ -69,19 +72,39 @@ prometheus_unauthorized="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0
 [[ "$ingester_unauthorized" == "401" || "$ingester_unauthorized" == "403" ]]
 [[ "$prometheus_unauthorized" == "401" ]]
 
-profiles_ready=false
+# Standalone validation has no rollout baseline and requires every desired profile healthy.
+baseline='{}'
+if [[ -n "${INGESTER_PROFILE_BASELINE:-}" ]]; then
+  baseline="$(jq -ce 'select(type == "object")' "$INGESTER_PROFILE_BASELINE")"
+fi
 for attempt in $(seq 1 90); do
   profiles="$(curl -fsS -H "Authorization: Bearer $ingester_token" "http://127.0.0.1:$INGESTER_PORT/ingesters")"
-  if jq -e '
-    all(.[] | select(.desired_state == "running");
-      .observed_state == "running" and .health_status == "healthy" and .lease_owner != null and .source_watermark != null)
-  ' <<<"$profiles" >/dev/null; then
-    profiles_ready=true
+  result="$(jq -ce --argjson before "$baseline" '
+    def current_lease:
+      (.lease_owner | type == "string" and length > 0) and
+      (try (.lease_expires_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 > now) catch false);
+    def acceptable:
+      $before[.strategy_key] as $old |
+      current_lease and (
+        (.observed_state == "running" and .health_status == "healthy" and .source_watermark != null) or
+        ($old.degraded and .observed_state == "degraded" and .health_status == "degraded" and
+         .desired_generation == $old.generation and .last_error_code == $old.error and
+         (.source_watermark != null or ($old.had_watermark | not))));
+    map(select(.desired_state == "running")) |
+    {missing: (($before | keys) - map(.strategy_key)),
+     regressions: [.[] | select(acceptable | not) | .strategy_key],
+     existing_degradation: [.[] | select(acceptable and .health_status == "degraded") | .strategy_key]}
+  ' <<<"$profiles")"
+  if jq -e '.missing == [] and .regressions == []' <<<"$result" >/dev/null; then
     break
+  fi
+  if (( attempt == 90 )); then
+    echo "Ingester verification failed: $result" >&2
+    exit 1
   fi
   sleep 5
 done
-[[ "$profiles_ready" == "true" ]]
+jq -r '.existing_degradation[] | "Warning: pre-existing ingester degradation: \(.)"' <<<"$result" >&2
 
 curl -fsS "http://127.0.0.1:$GRAFANA_PORT/api/health" | jq -e '.database == "ok"' >/dev/null
 curl -fsS -u "$grafana_user:$grafana_password" \

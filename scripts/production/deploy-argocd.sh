@@ -59,17 +59,20 @@ done
 # Pin admitted application state before enabling sync; raw production pushes must not
 # deploy old image pins before CD has selected secrets and promoted the new digest.
 DEPLOY_REVISION="$(git rev-parse HEAD)" yq '
-  (select(.kind == "Application" and (.metadata.name == "ingester" or .metadata.name == "polymarket-bot"))).spec.source.targetRevision = strenv(DEPLOY_REVISION) |
+  (select(.kind == "Application" and (.metadata.name == "ingester" or .metadata.name == "polymarket-bot" or .metadata.name == "db-migrate"))).spec.source.targetRevision = strenv(DEPLOY_REVISION) |
   (select(.kind == "Application" and .metadata.name == "external-secrets")).spec.sources[1].targetRevision = strenv(DEPLOY_REVISION)
 ' infra/production-k3s/argocd-observation.yaml > "$snapshot/applications.yaml"
 # Preserve already admitted application targets while upgrading Argo itself.
-for application in ingester polymarket-bot; do
-  previous="$(kubectl -n argocd get application "$application" -o json 2>/dev/null | jq -r 'if .spec.syncPolicy.automated.selfHeal == true then .spec.source.targetRevision else empty end' || true)"
+for application in ingester polymarket-bot db-migrate; do
+  previous="$(kubectl -n argocd get application "$application" -o json 2>/dev/null | jq -r 'if .metadata.name == "db-migrate" or .spec.syncPolicy.automated.selfHeal == true then .spec.source.targetRevision else empty end' || true)"
   if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then
     APPLICATION="$application" PREVIOUS="$previous" yq -i '(select(.kind == "Application" and .metadata.name == strenv(APPLICATION))).spec.source.targetRevision = strenv(PREVIOUS)' "$snapshot/applications.yaml"
   fi
 done
 kubectl apply -f "$snapshot/applications.yaml" >/dev/null
+kubectl -n argocd get application db-migrate -o json | jq -e '
+  .spec.syncPolicy.automated == null and (.spec.source.targetRevision | test("^[0-9a-f]{40}$")) and
+  .spec.destination.namespace == "capitonic"' >/dev/null
 kubectl -n argocd rollout status deployment/argocd-server --timeout=5m
 kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=5m
 kubectl -n argocd get configmap argocd-cm -o json | jq -e '

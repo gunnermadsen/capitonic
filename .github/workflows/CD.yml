@@ -118,6 +118,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_APPROVER: gunnermadsen
+          DEPLOY_COMPONENTS: ${{ needs.validate.outputs.deploy_components }}
         run: |
           set -euo pipefail
           echo 'live=false' >> "$GITHUB_OUTPUT"
@@ -138,6 +139,12 @@ jobs:
           jq -e --arg approver "$RELEASE_APPROVER" --arg revision "$GITHUB_SHA" '
             .merged == true and .merged_by.login == $approver and .merge_commit_sha == $revision
           ' <<< "$release" >/dev/null
+          if [[ ",$DEPLOY_COMPONENTS," == *,db-migrate,* ]]; then
+            head="$(jq -er '.head.sha' <<< "$release")"
+            # Compare the reviewed tree with the merge result, including the image pins.
+            tree="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha)"
+            [[ "$tree" == "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)" ]]
+          fi
           # The maintainer's manual GitHub PR merge authorizes release; a separate self-review is not required.
           echo 'live=true' >> "$GITHUB_OUTPUT"
           echo "Authorized release PR #$number; exact merged revision $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
@@ -206,6 +213,7 @@ jobs:
       DEPLOYMENT_SCOPE: selected
       DEPLOY_COMPONENTS: ${{ needs.validate.outputs.deploy_components }}
       PROMOTE_COMPONENTS: ${{ needs.validate.outputs.promote_components }}
+      APPROVED_MIGRATIONS: ''
     steps:
       - uses: actions/checkout@v6
         with:
@@ -224,6 +232,22 @@ jobs:
           [ -n "$expected" ]
           echo "$expected  /tmp/yq" | sha256sum -c -
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+      - name: Verify migration inputs against the approved runner
+        if: contains(format(',{0},', env.DEPLOY_COMPONENTS), ',db-migrate,')
+        env:
+          BASELINE: ${{ needs.validate.outputs.baseline }}
+        run: |
+          set -euo pipefail
+          values=capitonic-helm-chart/environments/production/db-migrate.yaml
+          source_revision="$(yq -er '.release.sourceRevision' "$values")"
+          git diff --exit-code "$source_revision" "$GITHUB_SHA" -- packages/db-migrate/src
+          # The merged release authorizes migrations added since the last successful deployment.
+          ids="$(git diff --name-only --diff-filter=A "$BASELINE" "$GITHUB_SHA" -- \
+            ':(glob)packages/db-migrate/src/migrations/[0-9]*.ts' |
+            cut -d/ -f5 | cut -d- -f1 | LC_ALL=C sort | paste -sd, -)"
+          [[ -z "$ids" || "$ids" =~ ^[0-9]{13}(,[0-9]{13})*$ ]]
+          echo "APPROVED_MIGRATIONS=$ids" >> "$GITHUB_ENV"
+          echo "Migration runner: $(yq -r '.release.digest' "$values") from $source_revision" >> "$GITHUB_STEP_SUMMARY"
       - name: Promote approved RC images and verify final tags
         if: env.PROMOTE_COMPONENTS != ''
         run: scripts/production/promote-production-images.sh
@@ -244,9 +268,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DEPLOY_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$APPROVED_MIGRATIONS" || "$APPROVED_MIGRATIONS" =~ ^[0-9]{13}(,[0-9]{13})*$ ]]
           checkout_payload="$(base64 -w0 scripts/production/checkout-revision.sh)"
-          command="install -d -m 0700 /run/capitonic && printf '%s' '$checkout_payload' | base64 -d > /run/capitonic/checkout-revision.sh && chmod 0700 /run/capitonic/checkout-revision.sh && /run/capitonic/checkout-revision.sh $DEPLOY_REVISION && rm -f /run/capitonic/checkout-revision.sh && cd /opt/polymarket-bot && DEPLOYMENT_SCOPE=$DEPLOYMENT_SCOPE DEPLOY_COMPONENTS=$DEPLOY_COMPONENTS scripts/production/deploy-k3s.sh"
-          scripts/production/run-ssm-command.sh "$INSTANCE_ID" 3300 'Deploy and verify Capitonic production' "$command"
+          command="install -d -m 0700 /run/capitonic && printf '%s' '$checkout_payload' | base64 -d > /run/capitonic/checkout-revision.sh && chmod 0700 /run/capitonic/checkout-revision.sh && /run/capitonic/checkout-revision.sh $DEPLOY_REVISION && rm -f /run/capitonic/checkout-revision.sh && cd /opt/polymarket-bot && DEPLOYMENT_SCOPE=$DEPLOYMENT_SCOPE DEPLOY_COMPONENTS=$DEPLOY_COMPONENTS APPROVED_MIGRATIONS=$APPROVED_MIGRATIONS scripts/production/deploy-k3s.sh"
+          scripts/production/run-ssm-command.sh "$INSTANCE_ID" 3300 'Deploy and verify Capitonic production' "$command" |
+            tee "$RUNNER_TEMP/deploy-result.json"
       - name: Record deployment evidence
         if: always()
         env:
@@ -256,5 +282,11 @@ jobs:
             echo "Deployment result: $DEPLOYMENT_RESULT"
             echo "Revision: $GITHUB_SHA"
             echo "Components: $DEPLOY_COMPONENTS"
+            if [[ -n "$APPROVED_MIGRATIONS" ]]; then
+              echo "Approved migrations: $APPROVED_MIGRATIONS"
+              if [[ -s "$RUNNER_TEMP/deploy-result.json" ]]; then
+                jq -r '.Output | split("\n")[] | select(startswith("Migration operation: "))' "$RUNNER_TEMP/deploy-result.json"
+              fi
+            fi
             echo 'Workflow logs retain deployment and verification evidence; CD publishes no Git refs.'
           } >> "$GITHUB_STEP_SUMMARY"

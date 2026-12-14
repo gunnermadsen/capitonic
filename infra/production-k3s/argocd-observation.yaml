@@ -18,6 +18,28 @@ spec:
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
+  name: db-migrate
+  namespace: argocd
+spec:
+  project: capitonic-production-observe
+  source:
+    repoURL: https://github.com/gunnermadsen/capitonic.git
+    targetRevision: production
+    path: capitonic-helm-chart/charts/db-migrate
+    helm:
+      releaseName: db-migrate
+      parameters:
+        - name: argoMigration
+          value: "true"
+      valueFiles:
+        - ../../environments/production/db-migrate.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: capitonic
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
   name: polymarket-bot
   namespace: argocd
 spec:
