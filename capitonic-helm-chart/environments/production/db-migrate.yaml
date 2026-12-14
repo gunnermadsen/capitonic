@@ -1,10 +1,10 @@
 environment: production
-image: 192200846560.dkr.ecr.eu-west-1.amazonaws.com/capitonic/db-migrate:v0.3.2-rc.0
+image: 192200846560.dkr.ecr.eu-west-1.amazonaws.com/capitonic/db-migrate:v0.3.3-rc.0
 imagePullPolicy: IfNotPresent
 imagePullSecrets:
   - name: ecr-registry
 postgresHost: timescaledb-0.timescaledb-headless
 release:
-  version: v0.3.2-rc.0
-  digest: sha256:e6e5952ac0385ea67483cbcc3c883feb555288bffb5f4deffb2b32f3c0ebb3b6
-  sourceRevision: dada80b01c8f371d306086a939690ec374fee480
+  version: v0.3.3-rc.0
+  digest: sha256:39ccca479cdc7b30b23a5160c7a21ef7422329d2f72115b24f01ccd0ad4eaa0b
+  sourceRevision: 9fc5f5765d2485cf30a45d8a0bf64478a81502ef
