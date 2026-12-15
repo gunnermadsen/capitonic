@@ -30,6 +30,12 @@ for component in "${components[@]}"; do
   esac
   image="$(yq -r .image "capitonic-helm-chart/environments/production/$component.yaml")"
   values="capitonic-helm-chart/environments/production/$component.yaml"
+  if [[ "$component" == ingester ]]; then
+    yq -e '.archiveStorage | (.type == "hostPath" and
+      .path == "/var/lib/rancher/k3s/storage/capitonic-archives" and
+      .runAsUser == 10003 and .runAsGroup == 10003)' "$values" >/dev/null
+    bash scripts/production/ingester-archive.sh check
+  fi
   version="$(yq -r '.release.version' "$values")"
   digest="$(yq -r '.release.digest' "$values")"
   source_revision="$(yq -r '.release.sourceRevision' "$values")"
