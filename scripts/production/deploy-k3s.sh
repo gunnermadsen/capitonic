@@ -34,7 +34,7 @@ for component in "${components[@]}"; do
     yq -e '.archiveStorage | (.type == "hostPath" and
       .path == "/var/lib/rancher/k3s/storage/capitonic-archives" and
       .runAsUser == 10003 and .runAsGroup == 10003)' "$values" >/dev/null
-    bash scripts/production/ingester-archive.sh check
+    bash scripts/production/ingester-archive.sh provision
   fi
   version="$(yq -r '.release.version' "$values")"
   digest="$(yq -r '.release.digest' "$values")"
